@@ -16,7 +16,7 @@
 #include "tor.h"
 
 #define APP_NAME L"Speed Force"
-#define SF_VERSION "1.5.4"
+#define SF_VERSION "1.5.5"
 static const char* kStartUrl = "https://sf.start/";
 // The image search page is ours (assets\lens), shown under Lens' own address: Lens refuses uploads that come from elsewhere.
 static const char* kLensUrl = "https://lens.google.com/speedforce/";
@@ -188,7 +188,7 @@ static void launchSelf(const wchar_t* arg) {
 // ---------------------------------------------------------------- settings and files
 static json defaultSettings() {
   return {{"folder", ""}, {"maxRes", 1080}, {"parallel", 2}, {"adMode", "HIDE"}, {"httpsOnly", true}, {"engine", "DuckDuckGo"},
-          {"home", "https://sf.start/"}, {"restoreTabs", true}, {"private", false}, {"theme", "SYSTEM"}, {"shieldsOff", json::array()}, {"engineUpdated", 0}, {"rejectCookies", true}, {"cookieGuard", false}};
+          {"home", "https://sf.start/"}, {"restoreTabs", true}, {"private", false}, {"theme", "SYSTEM"}, {"shieldsOff", json::array()}, {"engineUpdated", 0}, {"rejectCookies", true}, {"cookieGuard", false}, {"reelPlugin", false}, {"reelBgTabs", false}};
 }
 static void saveSettings() {
   int p = g_settings.value("parallel", 2);
@@ -407,6 +407,7 @@ static void loadTab(Tab* t, const string& url) {
   t->wv->Navigate(W(u).c_str());
 }
 
+static void ensureView(Tab* t);
 static Tab* newTab(const string& url, bool front = true, bool lazy = false) {
   auto up = std::make_unique<Tab>();
   Tab* t = up.get();
@@ -416,7 +417,7 @@ static Tab* newTab(const string& url, bool front = true, bool lazy = false) {
   if (lazy) { t->pending = url; t->title = hostOf(url).empty() ? url : hostOf(url); }
   else t->pending = url.empty() ? g_settings.value("home", string(kStartUrl)) : url;
   if (!lazy) t->url = t->pending;
-  if (front) selectTab(t); else pushState();
+  if (front) selectTab(t); else { if (!lazy) ensureView(t); pushState(); }
   return t;
 }
 
@@ -1120,6 +1121,73 @@ static void startVideoDownload(const string& id) {
           updateDl(id, {{"status", "DONE"}, {"file", U8(target)}, {"stage", ""}, {"speed", ""}, {"eta", ""}, {"size", humanSize((double)bestSize)}, {"percent", 100}}, true);
           RemoveDirectoryW(dir.c_str());
           FlashWindow(g_hwnd, TRUE);
+          {
+            string bid = c->j.value("batchId", "");
+            bool merge = c->j.value("mergeOnDone", false);
+            if (!bid.empty() && merge) {
+              std::vector<std::pair<int, string>> ready;
+              bool busy = false;
+              for (auto& x : g_dl) if (x.j.value("batchId", "") == bid && x.j.value("mergeOnDone", false)) {
+                string xs = x.j.value("status", "");
+                if (xs == "RUNNING" || xs == "QUEUED" || xs == "PAUSED") { busy = true; break; }
+                if (xs == "DONE" && !x.j.value("file", "").empty()) ready.push_back({x.j.value("batchOrder", 0), x.j.value("id", "")});
+              }
+              if (!busy && ready.size() >= 2) {
+                std::sort(ready.begin(), ready.end());
+                std::vector<wstring> files;
+                for (auto& [ord, xid] : ready) {
+                  if (auto* xd = findDl(xid)) { xd->j["mergeOnDone"] = false; files.push_back(W(xd->j.value("file", ""))); }
+                }
+                string mid = randomId();
+                json mj = {{"id", mid}, {"kind", "video"}, {"url", ""}, {"title", "Merged Reel (" + std::to_string(files.size()) + " parts)"},
+                           {"format", "merge"}, {"formatLabel", "Merged MP4"}, {"status", "RUNNING"}, {"percent", 50},
+                           {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", "Merging " + std::to_string(files.size()) + " videos…"}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
+                DownloadItem md; md.j = mj; g_dl.insert(g_dl.begin(), md); sendDownloads();
+                std::thread([mid, files] {
+                  wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work);
+                  wstring listPath = work + L"\\concat.txt";
+                  string txt;
+                  for (auto& fp : files) {
+                    string u = U8(fp);
+                    string esc;
+                    for (char ch : u) { if (ch == '\'') esc += "'\\''"; else esc += ch; }
+                    txt += "file '" + esc + "'\r\n";
+                  }
+                  writeFile(listPath, txt);
+                  makeDirs(saveFolder());
+                  wstring out = uniquePath(saveFolder(), L"Merged_" + W(mid) + L".mp4");
+                  wstring ff = g_engine + L"\\ffmpeg.exe";
+                  wstring cmd = L"\"" + ff + L"\" -hide_banner -loglevel error -y -f concat -safe 0 -i \"" + listPath + L"\" -c copy -movflags +faststart \"" + out + L"\"";
+                  STARTUPINFOW si{sizeof si}; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+                  PROCESS_INFORMATION pi{};
+                  DWORD code = 1;
+                  if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                  }
+                  if (code != 0 || !fileExists(out)) {
+                    DeleteFileW(out.c_str());
+                    wstring cmd2 = L"\"" + ff + L"\" -hide_banner -loglevel error -y";
+                    for (auto& fp : files) cmd2 += L" -i \"" + fp + L"\"";
+                    string flt;
+                    for (size_t i = 0; i < files.size(); i++) flt += "[" + std::to_string(i) + ":v:0][" + std::to_string(i) + ":a:0]";
+                    flt += "concat=n=" + std::to_string(files.size()) + ":v=1:a=1[v][a]";
+                    cmd2 += L" -filter_complex \"" + W(flt) + L"\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset veryfast -crf 22 -c:a aac -b:a 192k -movflags +faststart \"" + out + L"\"";
+                    PROCESS_INFORMATION pi2{};
+                    if (CreateProcessW(nullptr, cmd2.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi2)) {
+                      WaitForSingleObject(pi2.hProcess, INFINITE); GetExitCodeProcess(pi2.hProcess, &code); CloseHandle(pi2.hThread); CloseHandle(pi2.hProcess);
+                    }
+                  }
+                  DeleteFileW(listPath.c_str()); RemoveDirectoryW(work.c_str());
+                  WIN32_FILE_ATTRIBUTE_DATA fad{};
+                  double sz = (code == 0 && GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) ? (double)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
+                  postUi([mid, code, out, sz] {
+                    if (code == 0 && sz > 0) updateDl(mid, {{"status", "DONE"}, {"file", U8(out)}, {"stage", ""}, {"size", humanSize(sz)}, {"percent", 100}}, true);
+                    else updateDl(mid, {{"status", "FAILED"}, {"error", "Could not merge videos"}, {"stage", ""}}, true);
+                  });
+                }).detach();
+              }
+            }
+          }
         } else if (status == "PAUSED") {
           updateDl(id, {{"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
         } else if (status == "CANCELED") {
@@ -1161,6 +1229,7 @@ static void killDl(DownloadItem* d) {
 static string enqueueVideo(const json& a) {
   json j = {{"id", randomId()}, {"kind", "video"}, {"url", a.value("url", "")}, {"title", a.value("title", a.value("url", ""))}, {"format", a.value("format", "b")},
             {"formatLabel", a.value("label", "")}, {"audioOnly", a.value("audioOnly", false)}, {"entry", a.value("entry", 1)}, {"ctx", a["ctx"]},
+            {"batchId", a.value("batchId", "")}, {"batchOrder", a.value("batchOrder", 0)}, {"mergeOnDone", a.value("mergeOnDone", false)},
             {"status", "QUEUED"}, {"percent", 0}, {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", ""}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
   DownloadItem d; d.j = j;
   g_dl.insert(g_dl.begin(), d);
@@ -1524,11 +1593,12 @@ static void wireTab(Tab* t) {
     t->lastPopup = nowMs();
     bool clicked = user || nowMs() - t->lastGesture < 1500;
     if (!isHttp(u)) { if (clicked) openInstalledApp(u); return S_OK; }
-    if (modeFor(t) == "OFF") { if (Tab* ch = newTab(u)) ch->openerId = t->id; return S_OK; }
+    bool bg = g_settings.value("reelPlugin", false) && g_settings.value("reelBgTabs", false);
+    if (modeFor(t) == "OFF") { if (Tab* ch = newTab(u, !bg)) ch->openerId = t->id; return S_OK; }
     string c = classify(u);
     if (c == "TRACKER") return S_OK;
     // a link the person clicked opens in a tab, on any site; only the ad lists and gesture-less script popups are held back
-    if (c != "AD" && isHttp(u) && (user || (clicked && sameSite(u, t->url)))) { if (Tab* ch = newTab(u)) ch->openerId = t->id; return S_OK; }
+    if (c != "AD" && isHttp(u) && (user || (clicked && sameSite(u, t->url)))) { if (Tab* ch = newTab(u, !bg)) ch->openerId = t->id; return S_OK; }
     g_counts["popups"] = g_counts["popups"].get<int>() + 1;
     addBillboard("Popup", u, t->url);
     notice(mode() == "BLOCK" ? "Popup blocked" : "Popup sent to Shields log", (c != "AD" && clicked && isHttp(u)) ? json({{"label", "Open in tab"}, {"url", u}}) : json(nullptr));
@@ -2011,6 +2081,59 @@ static void handleUi(const json& m) {
     });
   }
   else if (c == "ytEnqueue") { string nid = enqueueVideo(A(0)); sendUi("panel", "downloads"); ret(nid); }
+  else if (c == "enqueueBatch") {
+    json req = A(0);
+    json urls = req.value("urls", json::array());
+    bool merge = req.value("merge", true);
+    string bid = randomId();
+    int added = 0;
+    for (size_t i = 0; i < urls.size() && added < 50; i++) {
+      string u = trim(urls[i].get<string>());
+      if (!isHttp(u)) continue;
+      enqueueVideo({{"url", u}, {"title", "Part " + std::to_string(added + 1)}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
+                    {"audioOnly", false}, {"entry", 1}, {"ctx", json::object()}, {"batchId", bid}, {"batchOrder", added}, {"mergeOnDone", merge && urls.size() >= 2}});
+      added++;
+    }
+    ret(added);
+  }
+  else if (c == "mergeCompleted") {
+    std::vector<wstring> files;
+    for (size_t i = g_dl.size(); i-- > 0;) {
+      auto& x = g_dl[i];
+      if (x.j.value("kind", "video") == "video" && x.j.value("status", "") == "DONE" && !x.j.value("audioOnly", false) && !x.j.value("file", "").empty())
+        files.push_back(W(x.j.value("file", "")));
+    }
+    if (files.size() >= 2) {
+      string mid = randomId();
+      json mj = {{"id", mid}, {"kind", "video"}, {"url", ""}, {"title", "Merged (" + std::to_string(files.size()) + " videos)"},
+                 {"format", "merge"}, {"formatLabel", "Merged MP4"}, {"status", "RUNNING"}, {"percent", 50},
+                 {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", "Merging " + std::to_string(files.size()) + " videos…"}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
+      DownloadItem md; md.j = mj; g_dl.insert(g_dl.begin(), md); sendDownloads();
+      std::thread([mid, files] {
+        wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work);
+        wstring listPath = work + L"\\concat.txt";
+        string txt;
+        for (auto& fp : files) { string u = U8(fp), esc; for (char ch : u) { if (ch == '\'') esc += "'\\''"; else esc += ch; } txt += "file '" + esc + "'\r\n"; }
+        writeFile(listPath, txt); makeDirs(saveFolder());
+        wstring out = uniquePath(saveFolder(), L"Merged_" + W(mid) + L".mp4");
+        wstring ff = g_engine + L"\\ffmpeg.exe";
+        wstring cmd = L"\"" + ff + L"\" -hide_banner -loglevel error -y -f concat -safe 0 -i \"" + listPath + L"\" -c copy -movflags +faststart \"" + out + L"\"";
+        STARTUPINFOW si{sizeof si}; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{}; DWORD code = 1;
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+          WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+        DeleteFileW(listPath.c_str()); RemoveDirectoryW(work.c_str());
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        double sz = (code == 0 && GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) ? (double)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
+        postUi([mid, code, out, sz] {
+          if (code == 0 && sz > 0) updateDl(mid, {{"status", "DONE"}, {"file", U8(out)}, {"stage", ""}, {"size", humanSize(sz)}, {"percent", 100}}, true);
+          else updateDl(mid, {{"status", "FAILED"}, {"error", "Could not merge videos"}, {"stage", ""}}, true);
+        });
+      }).detach();
+    }
+    ret();
+  }
   else if (c == "downloads") { json arr = json::array(); for (auto& d : g_dl) arr.push_back(d.j); ret(arr); }
   else if (c == "dl") { dlAction(A(0).get<string>(), A(1).is_string() ? A(1).get<string>() : ""); ret(); }
   else if (c == "openFile" || c == "showFile") {

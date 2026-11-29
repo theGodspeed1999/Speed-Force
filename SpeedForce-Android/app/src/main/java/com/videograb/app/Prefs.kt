@@ -68,6 +68,9 @@ object Prefs {
     var rejectCookies by pref("rejectCookies", true)
     /** Delete a site's cookies when it is closed (trusted sites keep theirs). */
     var cookieGuard by pref("cookieGuard", false)
+    /** Separate "Reel download" plugin: batch highest-quality downloads + FFmpeg merge + background tabs. */
+    var reelPlugin by pref("reelPlugin", false)
+    var reelBgTabs by pref("reelBgTabs", false)
     fun trustedSites(): Set<String> = sp.getStringSet("trustedSites", emptySet())!!.toSet()
     fun setTrusted(host: String, on: Boolean) {
         sp.edit().putStringSet("trustedSites", if (on) trustedSites() + host else trustedSites() - host).apply()

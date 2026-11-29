@@ -90,6 +90,18 @@ fun SettingsScreen(activity: MainActivity) {
                 darkPages = it; Prefs.darkPages = it; activity.applySettingsToTabs(); activity.tabs.current.webView.reload()
             }
         }
+        Section("Plugins") {
+            var reel by remember { mutableStateOf(Prefs.reelPlugin) }
+            var reelBg by remember { mutableStateOf(Prefs.reelBgTabs) }
+            SwitchRow("Reel download (batch & merge)", reel) {
+                reel = it; Prefs.reelPlugin = it
+            }
+            if (reel) {
+                SwitchRow("Open new tabs in background", reelBg) {
+                    reelBg = it; Prefs.reelBgTabs = it
+                }
+            }
+        }
         Section("App update") {
             var appChecking by remember { mutableStateOf(false) }
             var appStatus by remember { mutableStateOf("") }

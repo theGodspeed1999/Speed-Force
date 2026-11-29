@@ -336,8 +336,12 @@ class MainActivity : ComponentActivity(), TabListener {
     override fun newPopupTab(): BrowserTab = tabs.popupTab()
 
     override fun showPopupTab(tab: BrowserTab) {
-        screen = 0
-        tabs.show(tab)
+        if (Prefs.reelPlugin && Prefs.reelBgTabs) {
+            tabs.showBackground(tab)
+        } else {
+            screen = 0
+            tabs.show(tab)
+        }
     }
 
     override fun openInNewTab(url: String) {

@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.videograb.app.MainActivity
+import com.videograb.app.Prefs
 import com.videograb.app.download.DownloadItem
 import com.videograb.app.download.DownloadManager
 import com.videograb.app.download.MediaSaver
@@ -78,9 +79,44 @@ fun DownloadsScreen(activity: MainActivity) {
                 }
             }
         }
+        if (Prefs.reelPlugin) {
+            var batchLinks by remember { mutableStateOf("") }
+            var mergeOnDone by remember { mutableStateOf(true) }
+            Card(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("Reel download (batch & merge)", fontWeight = FontWeight.Bold, color = Color(0xFF2E7D32))
+                    OutlinedTextField(
+                        value = batchLinks, onValueChange = { batchLinks = it },
+                        minLines = 2, maxLines = 4,
+                        placeholder = { Text("Paste video links (one per line, up to 50)") },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Checkbox(mergeOnDone, { mergeOnDone = it })
+                        Text("Merge into one video when all finish", fontSize = 13.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton({ batchLinks = clipboard.getText()?.text ?: "" }) { Text("Paste") }
+                        Button(
+                            onClick = {
+                                val urls = batchLinks.lineSequence().mapNotNull { UrlUtils.extractUrl(it) ?: UrlUtils.toUrlOrSearch(it).takeIf { u -> !u.contains("duckduckgo.com/?q=") } }.toList()
+                                val added = DownloadManager.enqueueBatch(urls, mergeOnDone)
+                                if (added.isEmpty()) Toast.makeText(ctx, "No valid video links found", Toast.LENGTH_SHORT).show()
+                                else { Toast.makeText(ctx, "Queued ${added.size} videos at best quality", Toast.LENGTH_SHORT).show(); batchLinks = "" }
+                            },
+                            enabled = batchLinks.isNotBlank(),
+                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32), contentColor = Color.White),
+                        ) { Text(if (mergeOnDone) "Download & merge" else "Download") }
+                    }
+                }
+            }
+        }
 
         Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Downloads", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (Prefs.reelPlugin && items.count { it.status == Status.DONE && !it.direct && !it.audioOnly } >= 2) {
+                TextButton({ DownloadManager.mergeCompleted() }) { Text("Merge completed", color = Color(0xFF2E7D32)) }
+            }
             if (items.any { !it.isActive && it.status != Status.PAUSED }) {
                 TextButton({ DownloadManager.clearFinished() }) { Text("Clear finished") }
             }

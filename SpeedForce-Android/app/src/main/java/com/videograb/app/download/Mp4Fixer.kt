@@ -42,6 +42,34 @@ object Mp4Fixer {
         throw IllegalStateException("Could not turn '${file.name}' into MP4")
     }
 
+    /** Merges MP4 files seamlessly into [outFile]: fast stream copy first, re-encode fallback if codecs differ. */
+    fun mergeMp4s(context: Context, inputs: List<File>, outFile: File, onStage: (String) -> Unit): File {
+        require(inputs.size >= 2) { "Need at least 2 videos to merge" }
+        val listFile = File(outFile.parentFile, "concat.txt")
+        listFile.writeText(inputs.joinToString("\n") { "file '${it.absolutePath.replace("'", "'\\''")}'" })
+        onStage("Merging ${inputs.size} videos…")
+        val copyArgs = listOf("-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath, "-c", "copy", "-movflags", "+faststart", outFile.absolutePath)
+        if (run(context, copyArgs) && outFile.length() > 0) {
+            listFile.delete()
+            return outFile
+        }
+        outFile.delete()
+        onStage("Re-encoding & merging ${inputs.size} videos…")
+        val inArgs = ArrayList<String>().apply {
+            add("-hide_banner"); add("-loglevel"); add("error"); add("-y")
+            inputs.forEach { add("-i"); add(it.absolutePath) }
+        }
+        val filter = (0 until inputs.size).joinToString("") { "[$it:v:0][$it:a:0]" } + "concat=n=${inputs.size}:v=1:a=1[v][a]"
+        val encArgs = inArgs + listOf("-filter_complex", filter, "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outFile.absolutePath)
+        if (run(context, encArgs) && outFile.length() > 0) {
+            listFile.delete()
+            return outFile
+        }
+        listFile.delete()
+        outFile.delete()
+        throw IllegalStateException("Could not merge ${inputs.size} videos")
+    }
+
     /** Runs the ffmpeg that comes with the download engine, set up the same way the engine runs it. */
     private fun run(context: Context, args: List<String>): Boolean {
         val bin = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")

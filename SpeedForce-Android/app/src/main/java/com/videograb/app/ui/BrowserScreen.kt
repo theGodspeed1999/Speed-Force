@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -405,7 +406,11 @@ fun BrowserScreen(activity: MainActivity) {
 
     // ---------------- tabs ----------------
     if (showTabs) {
+        val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = tabs.currentIndex.coerceAtLeast(0))
         androidx.compose.runtime.LaunchedEffect(Unit) { tab.capture() }
+        androidx.compose.runtime.LaunchedEffect(showTabs) {
+            if (tabs.currentIndex in tabs.tabs.indices) gridState.scrollToItem(tabs.currentIndex)
+        }
         Dialog({ showTabs = false }, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -429,6 +434,7 @@ fun BrowserScreen(activity: MainActivity) {
                     }
                     LazyVerticalGrid(
                         GridCells.Fixed(2), Modifier.weight(1f).padding(horizontal = 10.dp),
+                        state = gridState,
                         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         itemsIndexed(tabs.tabs, key = { _, t -> t.id }) { i, t ->

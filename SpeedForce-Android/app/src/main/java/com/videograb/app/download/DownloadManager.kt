@@ -90,6 +90,85 @@ object DownloadManager {
         return item
     }
 
+    /** Queues multiple video URLs simultaneously at highest quality; optionally merges when all finish. */
+    fun enqueueBatch(urls: List<String>, merge: Boolean): List<DownloadItem> {
+        val clean = urls.map { it.trim() }.filter { UrlUtils.isHttp(it) }.distinct().take(50)
+        if (clean.isEmpty()) return emptyList()
+        val batchId = UUID.randomUUID().toString().take(8)
+        val created = clean.mapIndexed { idx, u ->
+            DownloadItem(
+                id = UUID.randomUUID().toString().take(12),
+                url = u,
+                title = "Part ${idx + 1}",
+                format = "bv*+ba/b",
+                formatLabel = "Best quality",
+                audioOnly = false,
+                ctx = RequestContext.capture(app, listOf(u), null),
+                batchId = batchId,
+                batchOrder = idx,
+                mergeOnDone = merge && clean.size >= 2,
+            )
+        }
+        edit { created.reversed() + it }
+        pump()
+        return created
+    }
+
+    fun mergeCompleted() {
+        val done = _items.value.filter { it.status == Status.DONE && !it.direct && !it.audioOnly && it.savedUri.isNotEmpty() }.reversed()
+        if (done.size >= 2) mergeItems(done, "Merged (${done.size} videos)")
+    }
+
+    private fun checkBatchMerge(batchId: String) {
+        if (batchId.isEmpty()) return
+        val group = _items.value.filter { it.batchId == batchId && it.mergeOnDone }
+        if (group.size < 2 || group.any { it.isActive || it.status == Status.PAUSED }) return
+        val ready = group.filter { it.status == Status.DONE && it.savedUri.isNotEmpty() }.sortedBy { it.batchOrder }
+        if (ready.size < 2) return
+        // Mark items as already merged so we don't trigger twice
+        val ids = ready.map { it.id }.toSet()
+        edit(save = false) { list -> list.map { if (it.id in ids) it.copy(mergeOnDone = false) else it } }
+        mergeItems(ready, "Merged Reel (${ready.size} parts)")
+    }
+
+    private fun mergeItems(sourceItems: List<DownloadItem>, title: String) {
+        val mergeId = UUID.randomUUID().toString().take(12)
+        val placeholder = DownloadItem(
+            id = mergeId, url = "", title = title, format = "merge", formatLabel = "Merged MP4",
+            audioOnly = false, status = Status.RUNNING, stage = "Preparing ${sourceItems.size} videos…",
+        )
+        edit { listOf(placeholder) + it }
+        scope.launch {
+            val dir = workDir(mergeId).apply { mkdirs() }
+            try {
+                kotlinx.coroutines.runBlocking { Engine.awaitReady() }
+                val parts = ArrayList<File>()
+                sourceItems.forEachIndexed { idx, src ->
+                    update(mergeId) { it.copy(stage = "Reading part ${idx + 1}/${sourceItems.size}…", percent = (idx * 50f / sourceItems.size)) }
+                    val f = File(dir, "part_%03d.mp4".format(idx))
+                    val uri = android.net.Uri.parse(src.savedUri)
+                    app.contentResolver.openInputStream(uri)?.use { input ->
+                        f.outputStream().use { out -> input.copyTo(out) }
+                    }
+                    if (f.exists() && f.length() > 0) parts.add(f)
+                }
+                if (parts.size < 2) throw IllegalStateException("Could not read at least 2 videos to merge")
+                val outName = title.replace(Regex("[\\\\/:*?\"<>|%\\p{Cntrl}]"), "_").trim().ifEmpty { "Merged" } + ".mp4"
+                val merged = Mp4Fixer.mergeMp4s(app, parts, File(dir, outName)) { st -> update(mergeId) { it.copy(stage = st, percent = 75f) } }
+                update(mergeId) { it.copy(stage = "Saving to gallery…", percent = 100f) }
+                val savedUri = MediaSaver.save(app, merged, Prefs.folderName)
+                val size = ProgressParser.humanSize(merged.length())
+                dir.deleteRecursively()
+                update(mergeId, save = true) { it.copy(status = Status.DONE, savedUri = savedUri.toString(), stage = "", sizeText = size, percent = 100f) }
+                notifyFinished(mergeId, true)
+            } catch (e: Throwable) {
+                dir.deleteRecursively()
+                update(mergeId, save = true) { it.copy(status = Status.FAILED, error = Engine.shortError(e), stage = "") }
+                notifyFinished(mergeId, false)
+            }
+        }
+    }
+
     /** Any file that is not a video: downloaded as it is and saved to the phone's Downloads folder. */
     fun enqueueDirect(url: String, ctx: RequestContext): DownloadItem {
         val guess = android.net.Uri.parse(url).lastPathSegment?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
@@ -120,6 +199,7 @@ object DownloadManager {
                     ctx = it.ctx.copy(cookies = emptyMap()))
             }
             notifyFinished(id, true)
+            checkBatchMerge(item.batchId)
         } catch (e: Throwable) {
             when (get(id)?.status) {
                 Status.PAUSED -> update(id, save = true) { it.copy(speed = "", eta = "", stage = "") }
@@ -242,6 +322,7 @@ object DownloadManager {
                     ctx = it.ctx.copy(cookies = emptyMap()))
             }
             notifyFinished(id, true)
+            checkBatchMerge(item.batchId)
         } catch (e: Throwable) {
             val cur = get(id)
             when (cur?.status) {

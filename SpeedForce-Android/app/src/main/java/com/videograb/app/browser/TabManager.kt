@@ -27,6 +27,11 @@ class TabManager(private val context: Context, private val listener: TabListener
         currentIndex = tabs.size - 1
     }
 
+    /** Adds [tab] without leaving the active tab. */
+    fun showBackground(tab: BrowserTab) {
+        tabs.add(tab)
+    }
+
     fun newTab(url: String): BrowserTab {
         val tab = BrowserTab(nextId++, context, listener)
         if (tabs.isNotEmpty()) { current.capture(); current.pause() }
