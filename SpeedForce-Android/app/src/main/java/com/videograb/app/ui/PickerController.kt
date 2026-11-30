@@ -15,6 +15,11 @@ import com.videograb.app.engine.RequestContext
 import com.videograb.app.util.StreamKind
 import com.videograb.app.util.UrlUtils
 import com.videograb.app.engine.StreamProbe
+import com.videograb.app.engine.StreamMatch
+import com.videograb.app.download.DownloadQueue
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,6 +39,8 @@ data class PickRequest(
     val durationHint: Int = 0,
     /** Picture size the page's player reports ("720"). */
     val heightHint: Int = 0,
+    /** The player's length to the fraction of a second (multiple download mode). */
+    val seconds: Double = 0.0,
     /** Streams the tab has caught so far; asked again while the picker waits for the player to start. */
     val liveStreams: (() -> List<SniffedStream>)? = null,
 )
@@ -93,6 +100,54 @@ class PickerController(private val context: Context, private val scope: Coroutin
                 add(s.url, "Captured ${s.kind.name}: ${UrlUtils.shortName(s.url)}", s.referer ?: req.pageUrl, s.userAgent, stream = true)
             }
         return list
+    }
+
+    // multiple download mode: one video is looked up at a time, so each knows which streams are taken
+    private val lookup = Mutex()
+    private val looked = ConcurrentHashMap<String, StreamProbe.Result>()
+    private var lastOrder = -1
+    private var lastPage = ""
+
+    /**
+     * Multiple download mode: the one address of the video that was tapped. A page that already loads the
+     * next videos has many streams; [StreamMatch] tells which one belongs to this video.
+     */
+    suspend fun addressOf(req: PickRequest): Candidate? = lookup.withLock {
+        withContext(Dispatchers.IO) {
+            val page = candidates(req).firstOrNull { it.url == req.pageUrl }
+            req.directUrl?.let { direct -> candidates(req).firstOrNull { it.url == direct }?.let { return@withContext it } }
+            if (req.seconds > 0) {
+                val site = UrlUtils.host(req.pageUrl).orEmpty()
+                if (site != lastPage) { lastPage = site; lastOrder = -1 }
+                // A second look a few seconds later: the stream may only just have started, or the server was slow
+                for (attempt in 0..1) {
+                    if (attempt > 0) delay(4000)
+                    val streams = (if (attempt > 0) req.liveStreams?.invoke().orEmpty().ifEmpty { req.streams } else req.streams)
+                        .filter { it.kind == StreamKind.HLS && !UrlUtils.looksLikePreviewClip(it.url) }
+                        .sortedBy { it.foundAt }
+                    val all = streams.map { s ->
+                        val origin = UrlUtils.origin(s.referer ?: req.pageUrl)
+                        Candidate(s.url, "Captured stream", RequestContext.capture(context, listOf(s.url, req.pageUrl, s.referer), s.referer ?: req.pageUrl, s.userAgent, origin), true)
+                    }
+                    // answers are kept: with fifty episodes each playlist is still read only once
+                    all.filter { !looked.containsKey(it.url) }.chunked(6).forEach { group ->
+                        group.map { cand -> cand to async { StreamProbe.probe(cand.url, cand.ctx, 0) } }
+                            .forEach { (cand, look) -> look.await()?.let { looked[cand.url] = it } }
+                    }
+                    val found = all.mapIndexedNotNull { i, cand ->
+                        val r = looked[cand.url]
+                        if (r == null || r.seconds <= 0) null
+                        else StreamMatch.Found(cand.url, i, kotlin.math.abs(r.seconds - req.seconds), r.qualities.isNotEmpty())
+                    }
+                    val pick = StreamMatch.choose(found, withContext(Dispatchers.Main) { DownloadQueue.items.map { it.url }.toSet() }, lastOrder)
+                    if (pick != null) {
+                        lastOrder = pick.order
+                        return@withContext all[pick.order]
+                    }
+                }
+            }
+            page // the page itself: yt-dlp looks for the video there
+        }
     }
 
     fun open(req: PickRequest) {
@@ -191,7 +246,8 @@ class PickerController(private val context: Context, private val scope: Coroutin
                         val shown = ui as? PickerUi.Ready
                         val known = withContext(Dispatchers.IO) { fillSizes(infos, first, v) }
                         val more = FormatOptionsBuilder.build(known[first], Prefs.maxResolution).size
-                        if (shown == null || more > maxOf(shown.options.size, 3)) showInfo(v, known, first, all)
+                        // a playlist always shows, even when one video's quick result is on screen already
+                        if (shown == null || more > maxOf(shown.options.size, 3) || known.size > maxOf(shown.infos.size, 1)) showInfo(v, known, first, all)
                         return@launch
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -225,6 +281,26 @@ class PickerController(private val context: Context, private val scope: Coroutin
             if (f.fileSize > 0 || !plain) f else f.copy(fileSize = StreamProbe.probe(f.url, c.ctx, 0)?.sizeBytes ?: 0L)
         }
         return infos.mapIndexed { i, x -> if (i == entry) x.copy(formats = formats) else x }
+    }
+
+    /** One press: every video of the playlist goes into the queue. */
+    fun downloadPlaylist(merge: Boolean) {
+        val r = ui as? PickerUi.Ready ?: return
+        job?.cancel()
+        job = scope.launch {
+            ui = PickerUi.Loading("Reading the whole playlist…")
+            try {
+                val titles = Engine.listPlaylist(context, r.candidate.url, r.candidate.ctx)
+                    .ifEmpty { r.infos.map { it.title } }
+                val n = DownloadManager.enqueuePlaylist(r.candidate.url, titles, r.candidate.ctx, merge)
+                ui = PickerUi.Hidden
+                android.widget.Toast.makeText(context, "Queued all $n videos. Menu, Downloads to follow them.", android.widget.Toast.LENGTH_LONG).show()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                ui = PickerUi.Failed(Engine.shortError(e), emptyList())
+            }
+        }
     }
 
     /** Add to the download queue. */

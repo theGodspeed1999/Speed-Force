@@ -19,6 +19,11 @@ object CookieGuard {
 
     fun clean(host: String) {
         if (!Prefs.cookieGuard || host.isEmpty() || trusted(host)) return
+        forget(host)
+    }
+
+    /** Throws away what [host] saved, whether or not the guard is switched on. */
+    fun forget(host: String) {
         val cookies = CookieManager.getInstance()
         val url = "https://$host/"
         val names = cookies.getCookie(url).orEmpty().split(';').map { it.substringBefore('=').trim() }.filter { it.isNotEmpty() }

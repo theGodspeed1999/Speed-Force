@@ -26,7 +26,7 @@ android {
         versionCode = Duration.between(
             ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneId.of("UTC")), now
         ).toMinutes().toInt()
-        versionName = "1.5.5 (" + now.withZoneSameInstant(ZoneId.systemDefault())
+        versionName = "1.5.6 (" + now.withZoneSameInstant(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")) + ")"
     }
 
@@ -50,6 +50,8 @@ android {
             signingConfig = signingConfigs.getByName("videograb")
         }
         release {
+            // -PsfTest: test builds let the test tools read pages; normal builds do not
+            isDebuggable = providers.gradleProperty("sfTest").isPresent
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("videograb")
         }
@@ -83,15 +85,15 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdl")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:$ytdl")
 
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation(platform("androidx.compose:compose-bom:2025.12.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
-    implementation("androidx.activity:activity-compose:1.9.3")
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
-    implementation("androidx.webkit:webkit:1.12.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("androidx.activity:activity-compose:1.12.2")
+    implementation("androidx.core:core-ktx:1.17.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
+    implementation("androidx.webkit:webkit:1.15.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("org.json:json:20240303")
 
     testImplementation("junit:junit:4.13.2")

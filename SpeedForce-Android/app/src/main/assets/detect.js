@@ -421,8 +421,9 @@
     '.ad-notification-popup', '[id^="ts_ad_native_"]', 'ins[data-key]',
     // ExoClick video slider in the corner
     '[class*="msg-video-slider"]', '[id$="-msg-video-slider-content"]', '.exo_wrapper',
-    '.__bai-overlay', '#int_hsSJlay', '[class*="bai-overlay"]',
+    '.__bai-overlay', '#int_hsSJlay', '[class*="bai-overlay"]', '.jw-hardlink-btn',
     // Google: full-screen "vignette", sticky bottom "anchor" and "side rail" ads, ad frames without an address
+    '.adsbox', '.textads', '.banner_ads', '.banner-ads', '.afs_ads',
     'ins[data-vignette-loaded]', 'ins[data-anchor-status]', 'ins[data-side-rail-status]', '[id^="google_ads_iframe"]', '[id^="aswift_"]'
   ].join(',');
   var styleAdded = false, ownStyles = [], revealed = false;
@@ -436,7 +437,9 @@
       // Frames and pictures fold away; other marked boxes stay in place so anti-adblock checks are happy
       : '[data-vgad]{opacity:0!important;pointer-events:none!important}iframe[data-vgad],ins[data-vgad],img[data-vgad]{display:none!important}') +
       // Ads floating over the page are always removed: an invisible one could still catch your taps
-      '[data-vgov]{display:none!important}';
+      '[data-vgov]{display:none!important}' +
+      // known ad slots are out of sight from the first moment, before the script has looked at the page
+      AD_SELECTORS + (CFG.mode === 'BLOCK' ? '{display:none!important}' : '{opacity:0!important;pointer-events:none!important}');
     root.appendChild(st);
     ownStyles.push(st);
     styleAdded = true;
@@ -505,9 +508,14 @@
     return t === 'SCRIPT' || t === 'STYLE' || t === 'LINK' || t === 'META' || t === 'NOSCRIPT' || t === 'HEAD' ||
       t === 'BODY' || el.hasAttribute('data-videograb') || el.hasAttribute('data-vgov');
   }
+  // A "real" video is a player, not an ad's little preview: player sized (240 x 130 and up), or most of the
+  // screen wide. A box holding one is never hidden, whatever ad label sits on top of it.
+  function isPlayerSized(v) {
+    return (v.offsetWidth >= 240 && v.offsetHeight >= 130) || v.offsetWidth > window.innerWidth * 0.6;
+  }
   function hasRealVideo(el) {
     var v = el.getElementsByTagName('video');
-    for (var i = 0; i < v.length; i++) if (v[i].offsetWidth > window.innerWidth * 0.6) return true;
+    for (var i = 0; i < v.length; i++) if (isPlayerSized(v[i]) && !isAdCard(v[i])) return true;
     return false;
   }
   function inFullscreen(el) {
@@ -590,6 +598,11 @@
   // A box labelled "Advertisement" is an ad, whatever network it comes from.
   var AD_LABEL = /^(advertisements?|advertising|adverts?|ads|sponsored|sponsored (ads?|links?|content)|ads? by .{1,20}|publicidad|publicit[eé]|werbung|anzeige|реклама|विज्ञापन|广告)$/i;
   var PROMO_BANNER = /\b(get access|full video here|watch & download|download full video|unlock full video|build the ai girl|your ai girlfriend|best porn)\b/i;
+  var PLAYER_PART = /(^|[\s_-])(jw|jwplayer|vjs|video-js|plyr|fp|flowplayer|player|controls?|controlbar)([\s_-]|$)/i;
+  function isPlayerPart(e) {
+    return PLAYER_PART.test((e.getAttribute('class') || '') + ' ' + (e.id || '')) ||
+      !!e.querySelector('[role="slider"],[class*="controlbar"],input[type="range"]');
+  }
   function labelledBox(label) {
     var link = label.closest && label.closest('a[href]');
     var best = (link && !hasRealVideo(link) && (link.innerText || '').length <= 150) ? link : null;
@@ -597,6 +610,7 @@
     for (var k = 0; k < 4 && up && up !== document.body && up !== document.documentElement; k++, up = up.parentElement) {
       var t = up.tagName;
       if (t === 'MAIN' || t === 'ARTICLE' || t === 'NAV' || t === 'HEADER' || t === 'FOOTER') break;
+      if (isPlayerPart(up)) break;
       var r = up.getBoundingClientRect();
       if (r.height > window.innerHeight * 0.7 || (up.innerText || '').length > 250 || hasRealVideo(up)) break;
       if (up.querySelector('iframe,img,ins,video,canvas,a[href]') && !up.querySelector('input,form,[data-videograb]')) best = up;
@@ -632,7 +646,7 @@
         }
       }
       if ((el.tagName === 'A' || el.tagName === 'DIV' || el.tagName === 'SPAN') && t.length >= 8 && t.length <= 120 && PROMO_BANNER.test(t)) {
-        if (el.closest('nav,header,footer,[data-vgad]') || el.querySelector('input,form,video,[data-videograb]')) continue;
+        if (el.closest('nav,header,footer,[data-vgad]') || el.querySelector('input,form,video,[data-videograb],[role="slider"],[class*="controlbar"]')) continue;
         if (el.tagName === 'DIV' && !el.querySelector('a[href]')) continue;
         var r = el.getBoundingClientRect();
         if (r.height <= 140 && !hasRealVideo(el)) {
@@ -686,6 +700,88 @@
     if (n) enforceAll();
   };
 
+  // --- video adverts known by how they are built, whatever network or address they come from ---
+  // 127.0.0.1 -> itself, www.a.b.example.com -> example.com, a.example.co.uk -> example.co.uk
+  function siteOf(h) {
+    h = (h || '').toLowerCase().replace(/^www\./, '');
+    if (!h || /^[\d.]+$|:/.test(h)) return h;
+    var p = h.split('.');
+    return p.slice(p.length > 2 && p[p.length - 1].length === 2 && p[p.length - 2].length <= 3 ? -3 : -2).join('.');
+  }
+  /** The link around a video, when it leads to another site than the page you are on. */
+  function outsideLink(v) {
+    var a = v.closest && v.closest('a[href]');
+    if (!a || !/^https?:/i.test(a.href)) return null;
+    var top = '';
+    try {
+      var o = location.ancestorOrigins;
+      top = o && o.length ? new URL(o[o.length - 1]).hostname : location.hostname;
+    } catch (e) { top = location.hostname; }
+    return siteOf(a.hostname) !== siteOf(top) ? a : null;
+  }
+  // a silent loop shaped like a banner (300x100, 728x90 ...): an advert, not something you came to watch
+  function isBannerLoop(v) {
+    var w = v.offsetWidth, h = v.offsetHeight;
+    return v.muted && v.loop && !v.controls && w > 0 && h > 0 && h <= 120 && w / h >= 2.2;
+  }
+  // a silent clip that is itself a link to another site (live-cam bubbles, "suggested for you"), or a banner loop
+  function isAdCard(v) {
+    return (v.muted && !v.controls && !!outsideLink(v)) || isBannerLoop(v) ||
+      // a silent loop served by an advert network, whatever its shape
+      (v.muted && v.loop && !v.controls && isAdHost(hostOf(srcOf(v))));
+  }
+  var toldParent = false;
+  function hideAdCards(frames) {
+    var vids = document.getElementsByTagName('video'), n = 0, ads = 0, others = 0;
+    for (var i = 0; i < vids.length; i++) {
+      var v = vids[i];
+      var done = v.closest('[data-vgad]');
+      if (!isAdCard(v)) { if (done) ads++; else others++; continue; }
+      // a card already hidden by its address may still sit in a floating box that is on screen
+      ads++;
+      var card = outsideLink(v) || v;
+      n += markOverlay(card);
+      // a floating box made of such cards goes as a whole (its close button and frame with it)
+      for (var k = 0, up = card.parentElement; k < 6 && up && up !== document.body && up !== document.documentElement; k++, up = up.parentElement) {
+        if (getComputedStyle(up).position !== 'fixed') continue;
+        if (up.offsetWidth * up.offsetHeight < window.innerWidth * window.innerHeight * 0.7 && !hasRealVideo(up)) n += markOverlay(up);
+        break;
+      }
+    }
+    // A frame from another place that holds only such cards asks the page around it to fold it away
+    // (a frame can only ever ask to hide itself)
+    if (ads && !others && !toldParent && window !== window.top) {
+      toldParent = true;
+      try { window.parent.postMessage({ __vgAdFrame: 1 }, '*'); } catch (e) {}
+    }
+    return n;
+  }
+  if (CFG.mode !== 'OFF') {
+    window.addEventListener('message', function (e) {
+      if (revealed || !e.data || e.data.__vgAdFrame !== 1) return;
+      var fr = document.getElementsByTagName('iframe');
+      for (var i = 0; i < fr.length; i++) {
+        if (fr[i].contentWindow !== e.source) continue;
+        // never a big frame: that could be the player itself
+        if (fr[i].offsetWidth * fr[i].offsetHeight < window.innerWidth * window.innerHeight * 0.35) {
+          addStyle();
+          if (markOverlay(fr[i])) enforce(fr[i]);
+        }
+        return;
+      }
+    });
+    // No flash: a video advert is hidden the moment it starts to load, not at the next look over the page
+    var quick = function (e) {
+      var v = e.target;
+      if (revealed || !v || v.tagName !== 'VIDEO' || !isAdCard(v)) return;
+      addStyle();
+      hideAdCards([]);
+      enforceAll();
+    };
+    ['loadstart', 'loadedmetadata', 'play'].forEach(function (t) { document.addEventListener(t, quick, true); });
+    addStyle();
+  }
+
   function scanAds() {
     if (CFG.mode === 'OFF' || revealed) return;
     addStyle();
@@ -729,6 +825,7 @@
       }
     }
     try { n += scanOverlays(); } catch (e) {}
+    try { n += hideAdCards(frames); } catch (e) {}
     if (n > 0) enforceAll(); // marks already hidden stay hidden through the style watcher
     continueAfterVignette();
     if (n > 0) { guardOn = true; send({ t: 'hidden', n: n, frames: frames, page: location.href }); }
@@ -893,13 +990,36 @@
     window.__vgReveal = function () { reveal(); return document.querySelectorAll('iframe').length; };
   }
 
+  // Multiple download mode: the button adds the video to a list instead of asking for a quality
+  var MULTI = !!CFG.multi;
+  function videoKey(v) { return srcOf(v) + ' ' + location.href; }
+  function buttonLook(v) {
+    var b = v.__vgButton;
+    if (!b) return;
+    var added = MULTI && v.__vgAddedKey === videoKey(v);
+    var text = !MULTI ? '⬇ Download' : added ? '✓ Added' : '＋ Add to list';
+    var color = !MULTI ? '#FB542B' : added ? '#2e7d32' : '#4c5fd5';
+    if (b.textContent !== text) b.textContent = text;
+    if (b.__vgColor !== color) { b.__vgColor = color; b.style.background = color; }
+  }
+  window.__vgSetMulti = function (on) {
+    MULTI = !!on;
+    for (var i = 0; i < tracked.length; i++) { tracked[i].__vgAddedKey = null; buttonLook(tracked[i]); }
+    var fr = document.getElementsByTagName('iframe');
+    for (i = 0; i < fr.length; i++) { try { fr[i].contentWindow.postMessage({ __vgMulti: MULTI }, '*'); } catch (e) {} }
+  };
+  // a frame only learns the new mode from the page around it; the worst a page could do with this is relabel the button
+  window.addEventListener('message', function (e) {
+    if (e.data && typeof e.data.__vgMulti === 'boolean' && e.source === window.parent && e.source !== window) window.__vgSetMulti(e.data.__vgMulti);
+  });
+
   function makeButton(v) {
     var b = document.createElement('div');
-    b.textContent = '⬇ Download';
+    b.textContent = MULTI ? '＋ Add to list' : '⬇ Download';
     b.setAttribute('data-videograb', '1');
     b.style.cssText = [
       'position:fixed', 'z-index:2147483647', 'display:none',
-      'background:#FB542B', 'color:#fff', 'font:bold 14px/1 sans-serif',
+      'background:' + (MULTI ? '#4c5fd5' : '#FB542B'), 'color:#fff', 'font:bold 14px/1 sans-serif',
       'padding:9px 13px', 'border-radius:18px', 'box-shadow:0 2px 8px rgba(0,0,0,.6)',
       'user-select:none', '-webkit-user-select:none', 'pointer-events:auto', 'cursor:pointer',
       'border:2px solid #fff', 'opacity:0.92'
@@ -910,6 +1030,7 @@
       if (e.stopImmediatePropagation) e.stopImmediatePropagation();
       if (WAKE && v.paused) wake();
       send({ t: 'video', frame: location.href, src: srcOf(v), title: document.title || '', dur: v.duration || 0, p: Math.min(v.videoWidth, v.videoHeight) || 0 });
+      if (MULTI) { v.__vgAddedKey = videoKey(v); buttonLook(v); }
     };
     b.addEventListener('click', fire, true);
     ['touchstart', 'touchend', 'mousedown', 'mouseup', 'pointerdown', 'pointerup'].forEach(function (t) {
@@ -950,6 +1071,7 @@
   // Moves the Download buttons with their videos. Runs at most once per screen refresh, and measures
   // every video before moving any button: mixing the two makes the phone re-measure the whole page
   // for each video, which made long pages stutter and freeze while scrolling.
+  var HOLD_MS = 1800;  // how long the button stays after the video stops
   var placeQueued = false;
   function place() {
     if (placeQueued) return;
@@ -964,13 +1086,20 @@
       if (!v.isConnected) {
         var old = v.__vgButton;
         if (old && old.parentNode) old.parentNode.removeChild(old);
+        // players take the video out for a moment while they build themselves: it gets a new button when it is back
+        v.__vgButton = null;
         tracked.splice(i, 1);
         continue;
       }
       var r = v.getBoundingClientRect();
-      var playing = !v.paused && !v.ended && v.readyState > 0;
+      var now = Date.now();
+      if (!v.paused && !v.ended && v.readyState > 0) v.__vgPlayedAt = now;
+      var playing = !!v.__vgPlayedAt && !v.ended && now - v.__vgPlayedAt < HOLD_MS;
       var inAd = v.closest && v.closest('[data-vgad]');
-      var visible = !inAd && playing && r.width >= 80 && r.height >= 50 && r.bottom > 0 && r.right > 0 && r.top < H && r.left < W;
+      // a clip that is a link is a preview or an advert; a silent live picture is a cam bubble
+      var notYours = !!v.closest('a[href]') || isBannerLoop(v) || (v.muted && v.duration === Infinity) || H < 150;
+      var visible = !inAd && !notYours && playing && r.width >= 80 && r.height >= 50 && r.bottom > 0 && r.right > 0 && r.top < H && r.left < W;
+      buttonLook(v);  // a feed that reuses one player gets "Add" again for the next video
       todo.push([v.__vgButton, visible, Math.max(4, r.top + 8) + 'px', Math.max(4, r.left + 8) + 'px']);
     }
     for (i = 0; i < todo.length; i++) {
@@ -1035,7 +1164,8 @@
     window.addEventListener('scroll', function () { lastScroll = Date.now(); place(); }, { capture: true, passive: true });
     window.addEventListener('resize', place);
     setInterval(scan, 1500);
-    setInterval(function () { skipAds(false); }, 400);
+    setInterval(function () { if (!document.hidden && tracked.length) place(); }, 600);  // keeps the button in step with playback, and removes it after the hold time
+    setInterval(function () { if (!document.hidden) skipAds(false); }, 400);
   }
 
   if (document.documentElement) start();

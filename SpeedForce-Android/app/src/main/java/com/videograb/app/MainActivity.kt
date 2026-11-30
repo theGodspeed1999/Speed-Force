@@ -68,6 +68,7 @@ import com.videograb.app.ui.PickerController
 import com.videograb.app.ui.PickerSheet
 import com.videograb.app.ui.SettingsScreen
 import com.videograb.app.ui.VideoGrabTheme
+import com.videograb.app.download.DownloadQueue
 import com.videograb.app.util.UrlUtils
 import com.videograb.app.util.VersionUtils
 import kotlinx.coroutines.launch
@@ -151,6 +152,14 @@ class MainActivity : ComponentActivity(), TabListener {
         if (startUrl != null || saved.isEmpty()) tabs.newTab(startUrl ?: Prefs.homePage)
         handleShare(intent)
         askPermissions()
+        // background advert tabs close by themselves
+        lifecycleScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(minOf(10_000L, Prefs.adTabSeconds * 500L).coerceAtLeast(1000L))
+                val n = tabs.closeExpiredAdTabs(Prefs.adTabSeconds * 1000L, Prefs.homePage)
+                if (n > 0) Toast.makeText(this@MainActivity, if (n == 1) "Closed an advert tab" else "Closed $n advert tabs", Toast.LENGTH_SHORT).show()
+            }
+        }
         lifecycleScope.launch {
             val s = WebViewHealth.check(applicationContext)
             val now = System.currentTimeMillis()
@@ -325,6 +334,35 @@ class MainActivity : ComponentActivity(), TabListener {
         }
     }
 
+    override fun onVideoQueued(tab: BrowserTab, frameUrl: String, src: String, title: String, seconds: Double) {
+        val key = if (UrlUtils.isHttp(src)) src else "$src ${tab.url} ${seconds.toInt()}"
+        if (!DownloadQueue.add(key, title.ifBlank { tab.title })) {
+            val full = DownloadQueue.items.size >= DownloadQueue.MAX
+            Toast.makeText(this, if (full) "The download list is full (50)" else "Already in the download list", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Added to the download list (${DownloadQueue.items.size}). Menu, Downloads to get them all.", Toast.LENGTH_SHORT).show()
+        val request = PickRequest(
+            pageUrl = tab.url, frameUrl = frameUrl.takeIf { it != tab.url }, directUrl = src.takeIf { UrlUtils.isHttp(it) },
+            title = title, streams = tab.streams.toList(), durationHint = seconds.toInt(), seconds = seconds,
+            liveStreams = { tab.streams.toList() },
+        )
+        lifecycleScope.launch {
+            val found = picker.addressOf(request)
+            if (found == null) DownloadQueue.remove(key) else DownloadQueue.resolved(key, found.url, found.ctx)
+        }
+    }
+
+    /** Switch multiple download mode; open pages relabel their video buttons at once. */
+    fun setMultiMode(on: Boolean) {
+        Prefs.multiMode = on
+        tabs.tabs.forEach {
+            if (!on) it.awake = false
+            it.installScript()
+            it.webView.evaluateJavascript("window.__vgSetMulti&&window.__vgSetMulti($on)", null)
+        }
+    }
+
     override fun onPopup(tab: BrowserTab, url: String?, toBillboard: Boolean) {
         blockedCount++
         if (url != null) {
@@ -336,8 +374,9 @@ class MainActivity : ComponentActivity(), TabListener {
     override fun newPopupTab(): BrowserTab = tabs.popupTab()
 
     override fun showPopupTab(tab: BrowserTab) {
-        if (Prefs.reelPlugin && Prefs.reelBgTabs) {
+        if (Prefs.multiMode || (Prefs.reelPlugin && Prefs.reelBgTabs)) {
             tabs.showBackground(tab)
+            if (Prefs.multiMode) Toast.makeText(this, "Opened in the background. Its timer keeps running while you stay here.", Toast.LENGTH_SHORT).show()
         } else {
             screen = 0
             tabs.show(tab)
@@ -444,7 +483,7 @@ class MainActivity : ComponentActivity(), TabListener {
     override fun onStop() {
         super.onStop()
         // Remember the open tabs; the app may be closed or swiped away from here on
-        if (::tabs.isInitialized) Prefs.saveTabs(tabs.urls(), tabs.currentIndex, tabs.times())
+        if (::tabs.isInitialized) Prefs.saveTabs(tabs.savedUrls(), tabs.savedFront(), tabs.savedTimes())
     }
 
     override fun onDestroy() {

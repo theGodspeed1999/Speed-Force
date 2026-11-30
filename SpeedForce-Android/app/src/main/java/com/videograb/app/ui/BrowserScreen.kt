@@ -306,6 +306,12 @@ fun BrowserScreen(activity: MainActivity) {
                     trailing = { androidx.compose.material3.Switch(privateMode, { privateMode = it; Prefs.privateMode = it; activity.applyPrivacyFlags() }) },
                 )
                 MenuRow(Icons.AutoMirrored.Filled.List, "Downloads", { showMenu = false; activity.openScreen(1) })
+                MenuRow(
+                    Icons.Filled.Add,
+                    if (Prefs.multiMode) "Multiple download mode: ON" else "Switch to multiple download mode",
+                    { activity.setMultiMode(!Prefs.multiMode); showMenu = false },
+                    hint = "Video buttons add to a list; links open behind you",
+                )
                 MenuRow(Icons.Filled.Star, "Bookmarks", { showMenu = false; showBookmarks = true })
                 MenuRow(Icons.Filled.Info, "History", { showMenu = false; showHistory = true })
                 HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))

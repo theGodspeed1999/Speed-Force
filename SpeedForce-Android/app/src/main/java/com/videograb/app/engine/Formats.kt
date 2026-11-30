@@ -54,6 +54,16 @@ data class DownloadOption(
 
 object FormatParser {
 
+    /** The names of all videos in a playlist, from yt-dlp "-J --flat-playlist" (empty: not a playlist). */
+    fun playlistTitles(json: String): List<String> {
+        val entries = org.json.JSONObject(json.substring(json.indexOf('{').coerceAtLeast(0))).optJSONArray("entries") ?: return emptyList()
+        return (0 until entries.length()).map { i ->
+            val e = entries.optJSONObject(i)
+            val title = e?.optString("title").orEmpty()
+            if (title.isBlank() || title == "null") "Video" else title
+        }
+    }
+
     /**
      * Parse yt-dlp "-J" JSON. A page with several videos comes back as a
      * playlist; every entry that has formats becomes one [MediaInfo].

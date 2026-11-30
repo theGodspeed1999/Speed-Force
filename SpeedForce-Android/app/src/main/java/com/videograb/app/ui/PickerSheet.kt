@@ -72,6 +72,15 @@ fun PickerSheet(picker: PickerController) {
                     )
                     Text("Source: ${ui.candidate.label}", fontSize = 12.sp, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (ui.infos.size > 1) {
+                        var merge by remember(ui.candidate) { mutableStateOf(false) }
+                        Button({ picker.downloadPlaylist(merge) }, Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                            Text("↓ Download whole playlist")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            androidx.compose.material3.Checkbox(merge, { merge = it })
+                            Text("Merge into one video when all finish", fontSize = 13.sp)
+                        }
+                        Text("Or pick a single video below.", fontSize = 12.sp, color = Color.Gray)
                         Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             ui.infos.forEachIndexed { i, _ ->
                                 FilterChip(i == ui.entry, { picker.selectEntry(i) }, label = { Text("Video ${i + 1}") })

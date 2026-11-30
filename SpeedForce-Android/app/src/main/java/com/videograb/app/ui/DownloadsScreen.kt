@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -41,9 +43,59 @@ import com.videograb.app.MainActivity
 import com.videograb.app.Prefs
 import com.videograb.app.download.DownloadItem
 import com.videograb.app.download.DownloadManager
+import com.videograb.app.download.DownloadQueue
 import com.videograb.app.download.MediaSaver
 import com.videograb.app.download.Status
 import com.videograb.app.util.UrlUtils
+
+/** Multiple download mode: the switch, and the videos collected so far. */
+@Composable
+private fun MultiDownloadCard(activity: MainActivity) {
+    var on by remember { mutableStateOf(Prefs.multiMode) }
+    var merge by remember { mutableStateOf(true) }
+    val queue = DownloadQueue.items
+    val ctx = LocalContext.current
+    Card(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Column(Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Multiple download mode", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                androidx.compose.material3.Switch(on, { on = it; activity.setMultiMode(it) })
+            }
+            if (on && queue.isEmpty()) {
+                Text("Play a video and tap \"+ Add to list\" on it. Add as many as you like, then download them together.", color = Color.Gray, fontSize = 13.sp)
+            }
+            if (queue.isNotEmpty()) {
+                Text("Download list (${queue.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                LazyColumn(Modifier.heightIn(max = 190.dp)) {
+                    itemsIndexed(queue, key = { _, v -> v.key }) { i, v ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${i + 1}. ${v.title}" + if (v.url.isEmpty()) " (finding…)" else "",
+                                Modifier.weight(1f), fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton({ DownloadQueue.remove(v.key) }) { Text("✕") }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(merge, { merge = it })
+                    Text("Merge into one video when all finish", fontSize = 13.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val n = DownloadManager.enqueueQueued(queue.toList(), merge)
+                            DownloadQueue.clear()
+                            Toast.makeText(ctx, "Queued $n videos at best quality", Toast.LENGTH_SHORT).show()
+                        },
+                        enabled = queue.all { it.url.isNotEmpty() },
+                    ) { Text("Download all (${queue.size})") }
+                    TextButton({ DownloadQueue.clear() }) { Text("Clear list") }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun DownloadsScreen(activity: MainActivity) {
@@ -79,6 +131,7 @@ fun DownloadsScreen(activity: MainActivity) {
                 }
             }
         }
+        MultiDownloadCard(activity)
         if (Prefs.reelPlugin) {
             var batchLinks by remember { mutableStateOf("") }
             var mergeOnDone by remember { mutableStateOf(true) }

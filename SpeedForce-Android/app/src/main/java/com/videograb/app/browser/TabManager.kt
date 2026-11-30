@@ -9,6 +9,7 @@ import androidx.compose.runtime.setValue
 /** Simple list of browser tabs. */
 class TabManager(private val context: Context, private val listener: TabListener) {
     companion object {
+        private const val LIVE_BACKGROUND_TABS = 8
         const val INACTIVE_MS = 30L * 24 * 3600 * 1000
         fun isInactive(lastUsedAt: Long, now: Long = System.currentTimeMillis()): Boolean = now - lastUsedAt >= INACTIVE_MS
     }
@@ -34,10 +35,11 @@ class TabManager(private val context: Context, private val listener: TabListener
 
     fun newTab(url: String): BrowserTab {
         val tab = BrowserTab(nextId++, context, listener)
-        if (tabs.isNotEmpty()) { current.capture(); current.pause() }
+        if (tabs.isNotEmpty()) { current.capture(); current.pause(); current.lastUsedAt = System.currentTimeMillis() }
         tabs.add(tab)
         currentIndex = tabs.size - 1
         tab.load(url)
+        sleepOld()
         return tab
     }
 
@@ -59,11 +61,24 @@ class TabManager(private val context: Context, private val listener: TabListener
 
     fun select(index: Int) {
         if (index in tabs.indices) {
-            if (index != currentIndex) { current.capture(); current.pause() }
+            if (index != currentIndex) { current.capture(); current.pause(); current.lastUsedAt = System.currentTimeMillis() }
             currentIndex = index
             tabs[index].lastUsedAt = System.currentTimeMillis()
             tabs[index].resume()
             tabs[index].loadPending()
+            sleepOld()
+        }
+    }
+
+    /** Only the most recently used background tabs keep their page loaded; dozens of live pages choke a phone. */
+    private fun sleepOld() {
+        val live = tabs.filter { it !== current && it.pendingUrl == null && !it.awake && it.url.startsWith("http") && !it.url.startsWith(Diagnostic.BASE) }
+        for (old in live.sortedByDescending { it.lastUsedAt }.drop(LIVE_BACKGROUND_TABS)) {
+            val i = tabs.indexOf(old)
+            val copy = BrowserTab(old.id, context, listener)
+            old.sleepInto(copy)
+            tabs[i] = copy
+            old.destroy()
         }
     }
 
@@ -91,10 +106,39 @@ class TabManager(private val context: Context, private val listener: TabListener
         return true
     }
 
-    /** Addresses of all open tabs (for reopening them next time). */
+    /** Addresses of all open tabs. */
     fun urls(): List<String> = tabs.map { it.pendingUrl ?: it.url }
 
     fun times(): List<Long> = tabs.map { it.lastUsedAt }
+
+    /** The tabs worth reopening next time: background advert tabs are not brought back. */
+    private fun kept() = tabs.filterIndexed { i, t -> t.adSince == 0L || i == currentIndex }
+    fun savedUrls(): List<String> = kept().map { it.pendingUrl ?: it.url }
+    fun savedTimes(): List<Long> = kept().map { it.lastUsedAt }
+    fun savedFront(): Int = if (tabs.isEmpty()) 0 else kept().indexOf(current).coerceAtLeast(0)
+
+    /**
+     * Closes advert tabs older than [limitMs] (never the one you are looking at: it goes once you leave it).
+     * Their sites\' cookies and history lines go too, unless you trust the site or have it open yourself.
+     */
+    fun closeExpiredAdTabs(limitMs: Long, homeUrl: String, now: Long = System.currentTimeMillis()): Int {
+        val due = tabs.filterIndexed { i, t -> i != currentIndex && t.adSince > 0 && now - t.adSince >= limitMs }
+        if (due.isEmpty()) return 0
+        val stillOpen = tabs.filter { it !in due && it.adSince == 0L }.map { it.pendingUrl ?: it.url }
+        val gone = HashSet<String>()
+        for (t in due) {
+            val sites = t.visited + listOfNotNull(com.videograb.app.util.UrlUtils.host(t.url))
+            t.webView.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(e){}", null)
+            for (h in sites) {
+                if (CookieGuard.trusted(h) || stillOpen.any { com.videograb.app.util.UrlUtils.sameSite(it, "https://$h/") }) continue
+                CookieGuard.forget(h)
+                gone.add(h)
+            }
+            close(tabs.indexOf(t), homeUrl)
+        }
+        com.videograb.app.Prefs.forgetHistory(gone)
+        return due.size
+    }
 
     fun inactiveTabs(now: Long = System.currentTimeMillis()): List<BrowserTab> =
         tabs.filterIndexed { i, t -> i != currentIndex && isInactive(t.lastUsedAt, now) }

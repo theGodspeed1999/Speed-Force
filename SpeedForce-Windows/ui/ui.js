@@ -167,7 +167,8 @@ function showNotice(n) {
   const a = $('notice-action');
   a.hidden = !n.action;
   if (n.action) { a.textContent = n.action.label || 'OK'; a.onclick = () => { cmd('noticeAction', n.action); hideNotice(); }; }
-  noticeTimer = setTimeout(hideNotice, 12000);
+  // an update waits for your answer; other notices go away by themselves
+  if (!(n.action && n.action.updateSetup)) noticeTimer = setTimeout(hideNotice, 12000);
   syncHeight();
 }
 function hideNotice() { $('notice').hidden = true; syncHeight(); }
@@ -265,11 +266,26 @@ const opt = (label, hint, checked, onchange) => h('label', { class: 'opt' },
 // ---- downloads
 function downloadsView() {
   const doneVids = downloads.filter(d => d.kind === 'video' && d.status === 'DONE' && !d.audioOnly).length;
+  const queue = (st && st.queue) || [];
+  const multi = !!(st && st.multi);
   const out = [h('div', { class: 'toolbar' },
     h('button', { class: 'btn', onclick: () => cmd('openFolder') }, 'Videos folder'),
     h('button', { class: 'btn', onclick: () => cmd('openFilesFolder') }, 'Files folder'),
     ...(settings && settings.reelPlugin && doneVids >= 2 ? [h('button', { class: 'btn', style: 'border-color:#2e7d32;color:#66bb6a', onclick: () => cmd('mergeCompleted') }, 'Merge completed')] : []),
     h('button', { class: 'btn', onclick: () => { cmd('dl', 'clearFinished', 'f0'); cmd('dl', 'clearFinished', 'x'); } }, 'Clear finished'))];
+  out.push(opt('Multiple download mode', 'The button on a video adds it to a list. Tabs you open stay in the background and keep their timers running.', multi,
+    async v => { settings = await cmd('setSetting', { multiMode: v }); renderPanel(); return settings; }));
+  if (queue.length) {
+    const mergeAll = h('input', { type: 'checkbox', checked: queue.length >= 2 });
+    out.push(h('div', { class: 'item' },
+      h('div', { class: 't' }, `Download list (${queue.length})`),
+      ...queue.map((q, i) => h('div', { class: 'qrow' }, h('span', {}, `${i + 1}. ${q.title || q.url}${q.url ? '' : ' (finding…)'}`),
+        h('button', { class: 'btn', title: 'Remove from list', onclick: () => cmd('queueRemove', q.id) }, '✕'))),
+      queue.length >= 2 ? h('label', { class: 'opt' }, mergeAll, 'Merge into one video when all finish') : null,
+      h('div', { class: 'acts' },
+        h('button', { class: 'btn primary', disabled: queue.some(q => !q.url), onclick: () => cmd('queueStart', queue.length >= 2 && mergeAll.checked) }, `Download all (${queue.length})`),
+        h('button', { class: 'btn', onclick: () => cmd('queueClear') }, 'Clear list'))));
+  }
   if (settings && settings.reelPlugin) {
     const ta = h('textarea', { placeholder: 'Paste video links (one per line, up to 50)', style: 'width:100%;min-height:64px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px;margin:6px 0;font:inherit' });
     const chk = h('input', { type: 'checkbox', checked: true });
@@ -321,6 +337,10 @@ function pickerView() {
   const dur = p.duration ? ` · ${Math.floor(p.duration / 60)}:${String(Math.round(p.duration % 60)).padStart(2, '0')}` : '';
   const out = [h('div', { class: 'big' }, p.title), h('div', { class: 's hint' }, 'From: ' + p.from + dur + ' · saved as MP4')];
   if (p.entries && p.entries.length > 1) {
+    const joinAll = h('input', { type: 'checkbox' });
+    out.push(h('button', { class: 'btn primary', onclick: e => pickerPlaylist(joinAll.checked, e.target) }, '⬇ Download whole playlist'),
+      h('label', { class: 'opt' }, joinAll, 'Merge into one video when all finish'),
+      h('p', { class: 'hint' }, 'Or pick a single video:'));
     out.push(h('select', { onchange: e => pickerEntry(Number(e.target.value)) },
       ...p.entries.map((t, i) => h('option', { value: i, selected: i === p.entry }, `${i + 1}. ${t}`))));
   }
@@ -501,6 +521,14 @@ function pickerChoose(i) {
   cmd('ytEnqueue', { url: ready.c.url, title: info.title, format: o.format, label: o.label, audioOnly: !!o.audioOnly, entry: ready.entry + 1, ctx: ready.c.ctx });
   pickerClose();
 }
+async function pickerPlaylist(merge, button) {
+  if (!ready) return;
+  button.disabled = true;
+  button.textContent = 'Reading the whole playlist…';
+  const r = await cmd('ytPlaylist', { url: ready.c.url, ctx: ready.c.ctx, merge });
+  if (r && r.ok) pickerClose();
+  else setPicker({ state: 'failed', message: (r && r.error) || 'The playlist could not be read', others: [] });
+}
 function pickerDirect(url) {
   const c = pickList.find(x => x.url === url);
   if (!c) return;
@@ -510,7 +538,11 @@ function pickerDirect(url) {
 }
 
 // ---------------------------------------------------------------- messages from the main process
-window.vg.on('state', s => { st = s; renderTabs(); renderBar(); if (panel === 'shields') renderPanel(); });
+window.vg.on('state', s => {
+  const before = JSON.stringify(st && [st.queue, st.multi]);
+  st = s; renderTabs(); renderBar();
+  if (panel === 'shields' || panel === 'inactive' || (panel === 'downloads' && before !== JSON.stringify([s.queue, s.multi]))) renderPanel();
+});
 window.vg.on('notice', showNotice);
 window.vg.on('find-open', openFind);
 window.vg.on('find-result', r => { $('find-count').textContent = r && r.matches != null ? `${r.activeMatchOrdinal || 0}/${r.matches}` : ''; });

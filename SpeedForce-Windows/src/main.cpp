@@ -11,12 +11,14 @@
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <thread>
 #include "WebView2.h"
 #include "tor.h"
 
 #define APP_NAME L"Speed Force"
-#define SF_VERSION "1.5.5"
+#define SF_VERSION "1.5.6"
 static const char* kStartUrl = "https://sf.start/";
 // The image search page is ours (assets\lens), shown under Lens' own address: Lens refuses uploads that come from elsewhere.
 static const char* kLensUrl = "https://lens.google.com/speedforce/";
@@ -76,6 +78,7 @@ struct Tab {
   Com<ICoreWebView2> wv;
   string url, title = "New tab", favicon, pending;
   wstring fpScript;  // id of the fingerprint-protection script in this tab
+  bool awake = false; // opened in the background in multiple download mode: the page believes it is on screen
   wstring pageScriptId;      // id of the blocking script in this tab, so it can be replaced
   std::set<string> visited;  // site names this tab showed (for the cookie guard)
   string lastNav;            // the address being loaded
@@ -89,6 +92,7 @@ struct Tab {
   ULONGLONG lastGesture = 0, lastBack = 0, lastPopup = 0, finished = 0, lastVideoTap = 0, hiddenSince = 0;
   bool canBack = false, canFwd = false;
   int openerId = 0;
+  ULONGLONG adSince = 0;  // went to another site in the background: closes by itself later
   int64_t lastUsed = unixMs();
   double zoom = 1.0;
   EventRegistrationToken resTok{}, msgTok{};
@@ -109,6 +113,7 @@ static bool g_fullscreen = false, g_pageFs = false, g_uiReady = false;  // windo
 static WINDOWPLACEMENT g_wp{};
 static LONG g_style = 0;
 static std::vector<string> g_closed;
+static json g_queue = json::array();  // multiple download mode: videos picked on pages, downloaded together later
 static std::set<string> g_httpAllowed;
 static json g_settings;
 static json g_stats = {{"blocked", 0}, {"bytes", 0}};
@@ -140,6 +145,10 @@ static void postUi(std::function<void()> f) {
 }
 
 // ---------------------------------------------------------------- windows and engine options
+#ifdef SF_TEST
+static wstring g_testPrefix;  // set when a test run is on: the window is off-screen and nothing outside it is touched
+static string g_testLog;
+#endif
 static bool g_private = false;    // this window is a private window: own empty profile, deleted on exit
 static bool g_secondary = false;
 static string g_torCc;             // set in a Tor window: the exit country asked for
@@ -188,7 +197,7 @@ static void launchSelf(const wchar_t* arg) {
 // ---------------------------------------------------------------- settings and files
 static json defaultSettings() {
   return {{"folder", ""}, {"maxRes", 1080}, {"parallel", 2}, {"adMode", "HIDE"}, {"httpsOnly", true}, {"engine", "DuckDuckGo"},
-          {"home", "https://sf.start/"}, {"restoreTabs", true}, {"private", false}, {"theme", "SYSTEM"}, {"shieldsOff", json::array()}, {"engineUpdated", 0}, {"rejectCookies", true}, {"cookieGuard", false}, {"reelPlugin", false}, {"reelBgTabs", false}};
+          {"home", "https://sf.start/"}, {"restoreTabs", true}, {"private", false}, {"theme", "SYSTEM"}, {"shieldsOff", json::array()}, {"engineUpdated", 0}, {"multiMode", false}, {"rejectCookies", true}, {"cookieGuard", false}, {"reelPlugin", false}, {"reelBgTabs", false}};
 }
 static void saveSettings() {
   int p = g_settings.value("parallel", 2);
@@ -252,6 +261,8 @@ static void replyUi(int id, const json& result) {
   to->PostWebMessageAsJson(W(m.dump()).c_str());
 }
 static void notice(const string& text, json action = nullptr) { sendUi("notice", {{"text", text}, {"action", action}}); }
+// the "update is ready" notice: the check can finish before the toolbar is there to show it
+static json g_updateNotice;
 
 static json tabState(Tab* t) {
   bool st = isStart(t->url);
@@ -279,6 +290,8 @@ static void doPushState() {
                 {"loading", t->loading}, {"insecure", startsWith(t->url, "http:")}, {"videos", t->videoCount}, {"streams", streams},
                 {"search", q.empty() ? json(nullptr) : json(q)}, {"zoom", (int)(t->zoom * 100 + 0.5)}};
   }
+  s["queue"] = g_queue;
+  s["multi"] = g_settings.value("multiMode", false);
   sendUi("state", s);
 }
 
@@ -357,16 +370,30 @@ static json addBillboard(const string& kind, const string& url, const string& pa
 }
 
 /** The script placed into every page and frame: bridge, settings, scam-box guard, detect.js. */
+// secret only the injected script knows: without it a page could report taps that never happened
+static string gestureKey() {
+  static string key;
+  if (key.empty()) {
+    unsigned char raw[16] = {};
+    HCRYPTPROV prov = 0;
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) { CryptGenRandom(prov, sizeof raw, raw); CryptReleaseContext(prov, 0); }
+    static const char* hex = "0123456789abcdef";
+    for (unsigned char b : raw) { key += hex[b >> 4]; key += hex[b & 15]; }
+  }
+  return key;
+}
 static string pageScript() {
   json ads = json::array();
   for (auto& h : split(g_pageHosts, '\n')) { string t = trim(h); if (!t.empty()) ads.push_back(t); }
   json off = g_settings["shieldsOff"];
-  json cfg = {{"reject", g_settings.value("rejectCookies", true)}, {"mode", mode()}, {"ads", mode() == "OFF" ? json::array() : ads}, {"wake", ""}, {"off", off}, {"scam", g_scamRe}};
+  json cfg = {{"multi", g_settings.value("multiMode", false)}, {"reject", g_settings.value("rejectCookies", true)}, {"mode", mode()}, {"ads", mode() == "OFF" ? json::array() : ads}, {"wake", ""}, {"off", off}, {"scam", g_scamRe}};
   string s = "(function(){if(window.VideoGrabNative)return;";
   s += "window.VideoGrabNative={postMessage:function(x){try{window.chrome.webview.postMessage(String(x).slice(0,20000))}catch(e){}}};";
   s += "var cfg=" + cfg.dump() + ";window.__vgCfg=cfg;";
   // A tap or key press by the user (lets downloads started by pages themselves be told apart)
-  s += "var last=0;function g(){var n=Date.now();if(n-last>400){last=n;window.VideoGrabNative.postMessage('{\"t\":\"gesture\"}')}}"
+  // only real input counts (isTrusted), and the report goes out through the sender saved before the page's own scripts ran
+  s += "var send=window.chrome.webview.postMessage.bind(window.chrome.webview);"
+       "var last=0;function g(e){if(!e.isTrusted)return;var n=Date.now();if(n-last>400){last=n;send('{\"t\":\"gesture\",\"k\":\"" + gestureKey() + "\"}')}}"
        "addEventListener('pointerdown',g,true);addEventListener('keydown',g,true);";
   s += "})();\n";
   // guard.js wants its settings as an argument; detect.js reads window.__vgCfg
@@ -383,6 +410,10 @@ static void wireTab(Tab* t);
 static void loadTab(Tab* t, const string& url);
 static void selectTab(Tab* t);
 static void reinstallScript();
+static void queueAdd(Tab* t, const string& src, const string& frame, const string& title, double seconds);
+static int runCurl(const wstring& args, string& out);
+static wstring quoteArg(const wstring& a);
+static string randomId();
 static void addPageScript(Tab* t);
 
 static string prepareUrl(Tab* t, string u) {
@@ -716,8 +747,8 @@ static void cleanOldUpdates(const wstring& dataDir) {
 static void checkAppUpdate(bool manual = false, int replyId = 0) {
   if (!manual && (g_private || !g_torCc.empty() || g_secondary)) return;
 #ifdef SF_TEST
-  wchar_t shotBuf[4] = {};
-  if (!manual && GetEnvironmentVariableW(L"SF_SHOT", shotBuf, 4)) return;
+  wchar_t shotBuf[4] = {}, mock[300] = {};
+  if (!manual && !GetEnvironmentVariableW(L"SF_UPDATE_API", mock, 300) && GetEnvironmentVariableW(L"SF_SHOT", shotBuf, 4)) return;
 #endif
   wstring dataDir = g_data;
   std::thread([dataDir, manual, replyId] {
@@ -726,7 +757,11 @@ static void checkAppUpdate(bool manual = false, int replyId = 0) {
     };
     if (!manual) cleanOldUpdates(dataDir);
     string body;
-    if (runCurl(L"-fsSL -m 15 -H \"User-Agent: SpeedForce\" \"https://api.github.com/repos/theGodspeed1999/Speed-Force/releases/latest\"", body) != 0) {
+    wstring api = L"https://api.github.com/repos/theGodspeed1999/Speed-Force/releases/latest";
+#ifdef SF_TEST
+    { wchar_t o[300] = {}; if (GetEnvironmentVariableW(L"SF_UPDATE_API", o, 300)) api = o; }
+#endif
+    if (runCurl(L"-fsSL -m 15 -H \"User-Agent: SpeedForce\" \"" + api + L"\"", body) != 0) {
       done("Could not reach GitHub."); return;
     }
     json j = json::parse(body, nullptr, false);
@@ -761,9 +796,135 @@ static void checkAppUpdate(bool manual = false, int replyId = 0) {
     }
     postUi([ver, setup, manual, replyId] {
       if (manual) replyUi(replyId, "Speed Force " + ver + " is ready.");
-      notice("Speed Force " + ver + " is ready.", {{"label", "Update & restart"}, {"updateSetup", U8(setup)}});
+      g_updateNotice = {{"text", "Speed Force " + ver + " is ready."}, {"action", {{"label", "Update & restart"}, {"updateSetup", U8(setup)}}}};
+      sendUi("notice", g_updateNotice);
     });
   }).detach();
+}
+
+/** A plain video file or playlist address (as opposed to a page, or a player's temporary "blob:" address). */
+static bool isMediaAddress(const string& u) {
+  if (!isHttp(u)) return false;
+  string p = lower(u.substr(0, u.find_first_of("?#")));
+  for (const char* ext : {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".m3u8", ".mpd"}) if (endsWith(p, ext)) return true;
+  return false;
+}
+/** What an HLS playlist says: how long it plays, and whether it lists several qualities. */
+struct HlsLook { double seconds = 0; bool master = false; };
+static HlsLook hlsLook(const string& url, const string& referer, int depth = 0) {
+  HlsLook r;
+  string body;
+  wstring args = L"-s -L -g --max-time 8 --max-filesize 3000000 -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36\"";
+  if (isHttp(referer)) args += L" -e " + quoteArg(W(referer));
+  if (runCurl(args + L" " + quoteArg(W(url)), body) != 0 || body.rfind("#EXTM3U", 0) != 0) return r;
+  std::istringstream in(body);
+  string line, variant;
+  bool next = false;
+  while (std::getline(in, line)) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    if (line.rfind("#EXT-X-STREAM-INF", 0) == 0) { r.master = true; next = true; }
+    else if (line.rfind("#EXTINF:", 0) == 0) r.seconds += atof(line.c_str() + 8);
+    else if (next && !line.empty() && line[0] != '#') { variant = line; next = false; }
+  }
+  if (r.master && depth == 0 && !variant.empty()) {
+    wchar_t full[4096]; DWORD n = 4096;
+    if (UrlCombineW(W(url).c_str(), W(variant).c_str(), full, &n, 0) == S_OK && isHttp(U8(full))) r.seconds = hlsLook(U8(full), referer, 1).seconds;
+  }
+  return r;
+}
+
+/** Which captured playlist belongs to a blob: video: same rules as the Android app (StreamMatch.kt). */
+struct MatchFound { string url; int order; double off; bool master; };
+static int chooseStream(const std::vector<MatchFound>& found, const std::set<string>& claimed, int lastOrder) {
+  bool anyMaster = false;
+  for (auto& f : found) if (f.off <= 1.5 && f.master) anyMaster = true;
+  auto usable = [&](const MatchFound& f) { return f.off <= 1.5 && (!anyMaster || f.master); };
+  double best = 1e9;
+  for (auto& f : found) if (usable(f) && !claimed.count(f.url)) best = std::min(best, f.off);
+  if (best > 1e8) {  // the same video tapped again
+    int same = -1;
+    for (size_t i = 0; i < found.size(); i++) if (usable(found[i]) && (same < 0 || found[i].off < found[same].off)) same = (int)i;
+    return same;
+  }
+  int first = -1, after = -1;
+  for (size_t i = 0; i < found.size(); i++) {
+    const MatchFound& f = found[i];
+    if (!usable(f) || claimed.count(f.url) || f.off > best + 0.35) continue;
+    if (first < 0 || f.order < found[first].order) first = (int)i;
+    if (f.order > lastOrder && (after < 0 || f.order < found[after].order)) after = (int)i;
+  }
+  return after >= 0 ? after : first;
+}
+
+/** The address of a queued video was found: two taps that turn out to be the same video stay one entry. */
+static void queueResolved(const string& id, const string& url, const string& referer) {
+  bool twice = false;
+  for (auto& q : g_queue) if (q.value("id", "") != id && q.value("url", "") == url) twice = true;
+  json left = json::array();
+  for (auto& q : g_queue) {
+    if (q.value("id", "") != id) { left.push_back(q); continue; }
+    if (twice) continue;
+    q["url"] = url; q["referer"] = referer;
+    left.push_back(q);
+  }
+  g_queue = left;
+  pushState();
+}
+
+static void queueAdd(Tab* t, const string& src, const string& frame, const string& title, double seconds) {
+  bool direct = isMediaAddress(src);
+  string page = t->url;
+  if (!isHttp(direct ? src : page) || g_queue.size() >= 50) return;
+  // a blob: player has no address of its own: its length tells which of the page's streams is its stream
+  string key = direct ? src : src + " " + page + " " + std::to_string((int)seconds);
+  for (auto& q : g_queue)
+    if (q.value("key", "") == key) { notice("That video is already in the list (" + std::to_string(g_queue.size()) + ")."); return; }
+  std::vector<Stream> candidates;
+  if (!direct && seconds > 0 && g_torCc.empty())
+    for (auto it = t->streams.rbegin(); it != t->streams.rend(); ++it)  // oldest first: the list of qualities loads first
+      if (it->url.find(".m3u8") != string::npos) candidates.push_back(*it);
+  string url = direct ? src : candidates.empty() ? page : "";
+  string referer = direct ? (isHttp(frame) ? frame : page) : "";
+  string id = randomId(), name = title.empty() ? t->title : title;
+  g_queue.push_back({{"id", id}, {"key", key}, {"url", url}, {"referer", referer}, {"title", name}});
+  notice("Added to the download list (" + std::to_string(g_queue.size()) + "). Open Downloads to get them all.");
+  pushState();
+  if (candidates.empty()) return;
+  std::set<string> taken;
+  for (auto& q : g_queue) taken.insert(q.value("url", ""));
+  std::thread([id, page, candidates, seconds, taken] {
+    // one look-up at a time, so each knows which streams are taken; every playlist is read only once
+    static std::mutex one;
+    static std::map<string, HlsLook> looked;
+    static std::set<string> chosen;
+    static int lastOrder = -1;
+    static string lastSite;
+    std::lock_guard<std::mutex> lock(one);
+    if (hostOf(page) != lastSite) { lastSite = hostOf(page); lastOrder = -1; chosen.clear(); }
+    std::vector<MatchFound> found;
+    for (size_t i = 0; i < candidates.size(); i++) {
+      auto hit = looked.find(candidates[i].url);
+      if (hit == looked.end()) {
+        HlsLook l = hlsLook(candidates[i].url, candidates[i].referer);
+        if (l.seconds <= 0) continue;
+        hit = looked.emplace(candidates[i].url, l).first;
+      }
+      found.push_back({candidates[i].url, (int)i, fabs(hit->second.seconds - seconds), hit->second.master});
+    }
+    std::set<string> claimed;
+    for (auto& u : chosen) if (taken.count(u)) claimed.insert(u);
+    int pick = chooseStream(found, claimed, lastOrder);
+    string url = page, ref;
+    if (pick >= 0) { url = found[pick].url; ref = candidates[found[pick].order].referer; lastOrder = found[pick].order; chosen.insert(url); }
+    postUi([id, url, ref] { queueResolved(id, url, ref); });
+  }).detach();
+}
+/** Multiple download mode on or off: pages already open change their button at once. */
+static void applyMultiMode() {
+  reinstallScript();
+  wstring js = g_settings.value("multiMode", false) ? L"window.__vgSetMulti&&__vgSetMulti(true)" : L"window.__vgSetMulti&&__vgSetMulti(false)";
+  for (auto& x : g_tabs) if (x->wv) x->wv->ExecuteScript(js.c_str(), nullptr);
+  pushState();
 }
 
 static void closeTab(Tab* t) {
@@ -784,6 +945,7 @@ static void closeTab(Tab* t) {
   t->closing = true;
   if (t->ctl) t->ctl->Close();
   bool wasCur = g_cur == t;
+  if (wasCur) g_cur = nullptr;  // the tab is deleted next: nothing may reach it through "current tab" afterwards
   g_tabs.erase(g_tabs.begin() + i);
   if (g_tabs.empty()) { g_cur = nullptr; newTab(g_settings.value("home", string(kStartUrl))); }
   else if (wasCur) selectTab(g_tabs[std::min(i, g_tabs.size() - 1)].get());
@@ -795,7 +957,7 @@ static void addStream(Tab* t, const string& url, const string& kind, const strin
   if (t->seen.count(key)) return;
   t->seen.insert(key);
   t->streams.insert(t->streams.begin(), Stream{url, kind, referer.empty() ? t->url : referer, t->url, nowMs()});
-  if (t->streams.size() > 40) t->streams.pop_back();
+  if (t->streams.size() > 200) t->streams.pop_back();
   pushState();
 }
 static void resetPage(Tab* t) {
@@ -824,8 +986,14 @@ static void openInstalledApp(const string& u) {
   HKEY hk = nullptr;
   if (RegOpenKeyExW(HKEY_CLASSES_ROOT, (W(scheme) + L"\\shell\\open\\command").c_str(), 0, KEY_READ, &hk) == ERROR_SUCCESS) {
     RegCloseKey(hk);
+#ifdef SF_TEST
+    if (!g_testPrefix.empty()) { g_testLog += "openInstalledApp would open " + u + "\n"; return; }
+#endif
     ShellExecuteW(g_hwnd, L"open", W(u).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   }
+#ifdef SF_TEST
+  else if (!g_testPrefix.empty()) g_testLog += "openInstalledApp no handler for " + scheme + "\n";
+#endif
 }
 
 // ---------------------------------------------------------------- picker request (the page logic is in ui\ui.js)
@@ -1035,12 +1203,107 @@ static void makeCookieFile(const std::vector<string>& urls, const string& name, 
   (*step)();
 }
 
+// ---- joining videos ----
+// ffmpeg, hidden; [log] gets what it printed
+static DWORD runFfmpeg(const wstring& args, string* log = nullptr) {
+  wstring cmd = L"\"" + g_engine + L"\\ffmpeg.exe\" -hide_banner " + args;
+  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+  HANDLE r = nullptr, w = nullptr;
+  if (!CreatePipe(&r, &w, &sa, 0)) return 1;
+  SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOW si{sizeof si};
+  si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES; si.wShowWindow = SW_HIDE;
+  si.hStdOutput = w; si.hStdError = w;
+  PROCESS_INFORMATION pi{};
+  BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(w);
+  DWORD code = 1;
+  if (ok) {
+    char b[4096]; DWORD n;
+    while (ReadFile(r, b, sizeof b, &n, nullptr) && n) if (log && log->size() < 200000) log->append(b, n);
+    WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+  }
+  CloseHandle(r);
+  return code;
+}
+
+struct ClipInfo { int w = 0, h = 0; double seconds = 0; string video, audio; };
+// what "ffmpeg -i file" says about a clip
+static ClipInfo clipInfo(const wstring& file) {
+  string log;
+  runFfmpeg(L"-i \"" + file + L"\"", &log);
+  ClipInfo c;
+  std::smatch m;
+  if (std::regex_search(log, m, std::regex("Duration: (\\d+):(\\d+):(\\d+\\.?\\d*)")))
+    c.seconds = std::stod(m[1]) * 3600 + std::stod(m[2]) * 60 + std::stod(m[3]);
+  if (std::regex_search(log, m, std::regex("Video: (\\w+)[^\\n]*?\\b([1-9]\\d{1,4})x([1-9]\\d{1,4})\\b"))) {
+    c.video = m[1].str() + " " + m[2].str() + "x" + m[3].str();
+    c.w = std::stoi(m[2]); c.h = std::stoi(m[3]);
+    // a copy also needs the same profile, pixel format and frame timing, or the joined file's clock breaks
+    size_t from = (size_t)m.position(0);
+    string line = log.substr(from, log.find('\n', from) - from);
+    std::smatch more;
+    for (const char* part : {"^Video: \\w+ \\(([^)/]+)\\)", "\\b(yuvj?[0-9a-z]+|nv12|gbrp[0-9a-z]*)\\b", "([\\d.]+k?) tbr", "([\\d.]+k?) tbn"})
+      if (std::regex_search(line, more, std::regex(part))) c.video += " " + more[1].str();
+      else c.video += " ?";
+  }
+  if (std::regex_search(log, m, std::regex("Audio: (\\w+)[^\\n]*?(\\d+) Hz, ([\\w.]+)")))
+    c.audio = m[1].str() + " " + m[2].str() + " " + m[3].str();
+  return c;
+}
+
+/** Joins [files] into [out]. Alike clips are copied as they are (fast, no quality lost); different ones are
+ *  converted to the first clip's picture size, because a plain copy of those "works" but plays broken. */
+static bool mergeVideos(const std::vector<wstring>& files, const wstring& out, const wstring& listPath) {
+  std::vector<ClipInfo> info;
+  for (auto& f : files) info.push_back(clipInfo(f));
+  bool alike = true;
+  for (auto& c : info) alike = alike && c.video == info[0].video && c.audio == info[0].audio;
+  if (alike) {
+    string txt;
+    for (auto& fp : files) { string u = U8(fp), esc; for (char ch : u) { if (ch == '\'') esc += "'\\''"; else esc += ch; } txt += "file '" + esc + "'\r\n"; }
+    writeFile(listPath, txt);
+    DWORD code = runFfmpeg(L"-loglevel error -y -f concat -safe 0 -i \"" + listPath + L"\" -c copy -movflags +faststart \"" + out + L"\"");
+    DeleteFileW(listPath.c_str());
+    if (code == 0 && fileExists(out)) return true;
+    DeleteFileW(out.c_str());
+  }
+  int w = info[0].w / 2 * 2, h = info[0].h / 2 * 2;
+  if (w < 2 || h < 2) return false;
+  wstring args = L"-loglevel error -y";
+  for (auto& f : files) args += L" -i \"" + f + L"\"";
+  string size = std::to_string(w) + ":" + std::to_string(h), flt, join;
+  for (size_t i = 0; i < files.size(); i++) {
+    string n = std::to_string(i);
+    flt += "[" + n + ":v:0]scale=" + size + ":force_original_aspect_ratio=decrease,pad=" + size + ":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v" + n + "];";
+    // a clip without sound gets silence as long as itself, so the others keep theirs
+    if (!info[i].audio.empty()) flt += "[" + n + ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a" + n + "];";
+    else flt += "anullsrc=r=48000:cl=stereo,atrim=duration=" + std::to_string(info[i].seconds) + "[a" + n + "];";
+    join += "[v" + n + "][a" + n + "]";
+  }
+  flt += join + "concat=n=" + std::to_string(files.size()) + ":v=1:a=1[v][a]";
+  args += L" -filter_complex \"" + W(flt) + L"\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset veryfast -crf 22 -c:a aac -b:a 192k -movflags +faststart \"" + out + L"\"";
+  if (runFfmpeg(args) == 0 && fileExists(out)) return true;
+  DeleteFileW(out.c_str());
+  return false;
+}
+
 static void updateDl(const string& id, const json& change, bool save = false) {
   if (auto* d = findDl(id)) { for (auto it = change.begin(); it != change.end(); ++it) d->j[it.key()] = it.value(); }
   sendDownloads();
   if (save) persistDownloads();
 }
 static void pumpDownloads();
+
+/** Empties a download's work folder (half-made files would be taken as "already downloaded" by the next try). */
+static void clearFolder(const wstring& dir) {
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((dir + L"\\" + fd.cFileName).c_str()); } while (FindNextFileW(h, &fd));
+  FindClose(h);
+}
 
 static void startVideoDownload(const string& id) {
   DownloadItem* d = findDl(id);
@@ -1051,10 +1314,25 @@ static void startVideoDownload(const string& id) {
   makeCookieFile(urls, id, [=](wstring cookies) {
     wstring dir = g_data + L"\\work\\" + W(id);
     makeDirs(dir);
-    std::vector<string> args = {"-f", item.value("format", "b"), "-o", U8(dir) + "\\%(title).80B.%(ext)s", "--playlist-items", std::to_string(item.value("entry", 1)),
+    // videos from the download list are saved under their numbered list name, not the stream's file name
+    string out = "%(title).80B";
+    if (!item.value("fileName", "").empty()) {
+      out.clear();
+      for (char ch : item.value("fileName", "")) out += ((unsigned char)ch < 32 || strchr("\\/:*?\"<>|%", ch)) ? '_' : ch;
+      size_t cutAt = std::min<size_t>(out.size(), 90);
+      while (cutAt < out.size() && cutAt > 0 && ((unsigned char)out[cutAt] & 0xC0) == 0x80) cutAt--;  // not inside a letter
+      out.resize(cutAt);
+      size_t lastReal = out.find_last_not_of(" .");
+      out = lastReal == string::npos ? "video" : out.substr(0, lastReal + 1);
+    }
+    std::vector<string> args = {"-f", item.value("format", "b"), "-o", U8(dir) + "\\" + out + ".%(ext)s", "--playlist-items", std::to_string(item.value("entry", 1)),
                                 "--no-mtime", "--newline", "--concurrent-fragments", "4", "--retries", "10", "--fragment-retries", "10"};
     if (item.value("audioOnly", false)) { args.push_back("-x"); args.push_back("--audio-format"); args.push_back("m4a"); }
-    else { args.push_back("--merge-output-format"); args.push_back("mp4"); }
+    else {
+      args.push_back("--merge-output-format"); args.push_back("mp4");
+      // always MP4: repacked as it is; converted only when its video or sound cannot go into an MP4
+      args.push_back(item.value("recode", false) ? "--recode-video" : "--remux-video"); args.push_back("mp4");
+    }
     for (auto& a : commonArgs()) args.push_back(a);
     json ctx = item["ctx"];
     args.push_back("--user-agent"); args.push_back(jstr(ctx, "userAgent"));
@@ -1114,6 +1392,12 @@ static void startVideoDownload(const string& id) {
             updateDl(id, {{"status", "FAILED"}, {"error", "Blocked for safety: not a video or audio file"}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
             pumpDownloads(); return;
           }
+          // some videos cannot just be repacked into MP4 (the download tool then keeps them as they were): convert those
+          if (!c->j.value("audioOnly", false) && !c->j.value("recode", false) && (dot == wstring::npos || lower(U8(best.substr(dot))) != ".mp4")) {
+            clearFolder(dir);
+            updateDl(id, {{"status", "QUEUED"}, {"recode", true}, {"percent", 0}, {"stage", "Converting to MP4…"}}, true);
+            pumpDownloads(); return;
+          }
           makeDirs(saveFolder());
           wstring name = best.substr(best.find_last_of(L'\\') + 1);
           wstring target = uniquePath(saveFolder(), name);
@@ -1144,40 +1428,10 @@ static void startVideoDownload(const string& id) {
                            {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", "Merging " + std::to_string(files.size()) + " videos…"}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
                 DownloadItem md; md.j = mj; g_dl.insert(g_dl.begin(), md); sendDownloads();
                 std::thread([mid, files] {
-                  wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work);
-                  wstring listPath = work + L"\\concat.txt";
-                  string txt;
-                  for (auto& fp : files) {
-                    string u = U8(fp);
-                    string esc;
-                    for (char ch : u) { if (ch == '\'') esc += "'\\''"; else esc += ch; }
-                    txt += "file '" + esc + "'\r\n";
-                  }
-                  writeFile(listPath, txt);
-                  makeDirs(saveFolder());
+                  wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work); makeDirs(saveFolder());
                   wstring out = uniquePath(saveFolder(), L"Merged_" + W(mid) + L".mp4");
-                  wstring ff = g_engine + L"\\ffmpeg.exe";
-                  wstring cmd = L"\"" + ff + L"\" -hide_banner -loglevel error -y -f concat -safe 0 -i \"" + listPath + L"\" -c copy -movflags +faststart \"" + out + L"\"";
-                  STARTUPINFOW si{sizeof si}; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-                  PROCESS_INFORMATION pi{};
-                  DWORD code = 1;
-                  if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-                    WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-                  }
-                  if (code != 0 || !fileExists(out)) {
-                    DeleteFileW(out.c_str());
-                    wstring cmd2 = L"\"" + ff + L"\" -hide_banner -loglevel error -y";
-                    for (auto& fp : files) cmd2 += L" -i \"" + fp + L"\"";
-                    string flt;
-                    for (size_t i = 0; i < files.size(); i++) flt += "[" + std::to_string(i) + ":v:0][" + std::to_string(i) + ":a:0]";
-                    flt += "concat=n=" + std::to_string(files.size()) + ":v=1:a=1[v][a]";
-                    cmd2 += L" -filter_complex \"" + W(flt) + L"\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset veryfast -crf 22 -c:a aac -b:a 192k -movflags +faststart \"" + out + L"\"";
-                    PROCESS_INFORMATION pi2{};
-                    if (CreateProcessW(nullptr, cmd2.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi2)) {
-                      WaitForSingleObject(pi2.hProcess, INFINITE); GetExitCodeProcess(pi2.hProcess, &code); CloseHandle(pi2.hThread); CloseHandle(pi2.hProcess);
-                    }
-                  }
-                  DeleteFileW(listPath.c_str()); RemoveDirectoryW(work.c_str());
+                  DWORD code = mergeVideos(files, out, work + L"\\concat.txt") ? 0 : 1;
+                  RemoveDirectoryW(work.c_str());
                   WIN32_FILE_ATTRIBUTE_DATA fad{};
                   double sz = (code == 0 && GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) ? (double)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
                   postUi([mid, code, out, sz] {
@@ -1192,6 +1446,9 @@ static void startVideoDownload(const string& id) {
           updateDl(id, {{"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
         } else if (status == "CANCELED") {
           persistDownloads();
+        } else if (!c->j.value("recode", false) && (rr.err.find("Conversion failed") != string::npos || rr.err.find("VideoRemuxer") != string::npos)) {
+          clearFolder(dir);
+          updateDl(id, {{"status", "QUEUED"}, {"recode", true}, {"stage", "Converting to MP4…"}}, true);
         } else if (rr.err.find("403") != string::npos && (!jstr(c->j["ctx"], "referer").empty() || !jstr(c->j["ctx"], "origin").empty())) {
           // some servers refuse requests that say which page you came from: try again without
           json ctx = c->j["ctx"]; ctx["referer"] = ""; ctx["origin"] = "";
@@ -1229,7 +1486,7 @@ static void killDl(DownloadItem* d) {
 static string enqueueVideo(const json& a) {
   json j = {{"id", randomId()}, {"kind", "video"}, {"url", a.value("url", "")}, {"title", a.value("title", a.value("url", ""))}, {"format", a.value("format", "b")},
             {"formatLabel", a.value("label", "")}, {"audioOnly", a.value("audioOnly", false)}, {"entry", a.value("entry", 1)}, {"ctx", a["ctx"]},
-            {"batchId", a.value("batchId", "")}, {"batchOrder", a.value("batchOrder", 0)}, {"mergeOnDone", a.value("mergeOnDone", false)},
+            {"batchId", a.value("batchId", "")}, {"batchOrder", a.value("batchOrder", 0)}, {"mergeOnDone", a.value("mergeOnDone", false)}, {"fileName", a.value("fileName", "")},
             {"status", "QUEUED"}, {"percent", 0}, {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", ""}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
   DownloadItem d; d.j = j;
   g_dl.insert(g_dl.begin(), d);
@@ -1365,6 +1622,7 @@ static void wireTab(Tab* t) {
   })), &tk);
   // script for every page and frame
   addPageScript(t);
+  if (t->awake) t->wv->AddScriptToExecuteOnDocumentCreated(W(readFile(g_assets + L"\\awake.js")).c_str(), nullptr);
   applyFingerprint(t);
   wv->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
   // every request: ads and trackers are stopped here; video streams are noted
@@ -1593,12 +1851,21 @@ static void wireTab(Tab* t) {
     t->lastPopup = nowMs();
     bool clicked = user || nowMs() - t->lastGesture < 1500;
     if (!isHttp(u)) { if (clicked) openInstalledApp(u); return S_OK; }
-    bool bg = g_settings.value("reelPlugin", false) && g_settings.value("reelBgTabs", false);
-    if (modeFor(t) == "OFF") { if (Tab* ch = newTab(u, !bg)) ch->openerId = t->id; return S_OK; }
+    bool multi = g_settings.value("multiMode", false);
+    bool bg = multi || (g_settings.value("reelPlugin", false) && g_settings.value("reelBgTabs", false));
+    // in multiple download mode another site opened behind you (or anything such a tab opens) is on the clock
+    bool onClock = multi && (t->adSince != 0 || !sameSite(u, t->url));
+    auto openTab = [t, u, bg, onClock] { if (Tab* ch = newTab(u, !bg)) { ch->openerId = t->id; ch->awake = bg; if (onClock) ch->adSince = nowMs(); } };
+    if (modeFor(t) == "OFF") { openTab(); return S_OK; }
     string c = classify(u);
     if (c == "TRACKER") return S_OK;
+    if (multi && clicked) {
+      openTab();
+      notice("Opened in the background. Its timer keeps running while you stay here.");
+      return S_OK;
+    }
     // a link the person clicked opens in a tab, on any site; only the ad lists and gesture-less script popups are held back
-    if (c != "AD" && isHttp(u) && (user || (clicked && sameSite(u, t->url)))) { if (Tab* ch = newTab(u, !bg)) ch->openerId = t->id; return S_OK; }
+    if (c != "AD" && isHttp(u) && (user || (clicked && sameSite(u, t->url)))) { openTab(); return S_OK; }
     g_counts["popups"] = g_counts["popups"].get<int>() + 1;
     addBillboard("Popup", u, t->url);
     notice(mode() == "BLOCK" ? "Popup blocked" : "Popup sent to Shields log", (c != "AD" && clicked && isHttp(u)) ? json({{"label", "Open in tab"}, {"url", u}}) : json(nullptr));
@@ -1659,13 +1926,16 @@ static void wireTab(Tab* t) {
     if (g_adHosts.blocks(fromHost) && g_settings.value("adMode", "HIDE") != "OFF") return S_OK;  // ad frames cannot trigger anything
     auto o = json::parse(data, nullptr, false);
     if (!o.is_object()) return S_OK;
+    // the page chooses what is in the message: a wrong kind of value is ignored, it must not end the app
+    try {
     string type = o.value("t", "");
-    if (type == "gesture") { t->lastGesture = nowMs(); return S_OK; }
+    if (type == "gesture") { if (o.value("k", "") == gestureKey()) t->lastGesture = nowMs(); return S_OK; }
     if (type == "video") {
       ULONGLONG now = nowMs();
       if (now - t->lastVideoTap < 1500) return S_OK;
       t->lastVideoTap = now;
       if (t != g_cur) return S_OK;
+      if (g_settings.value("multiMode", false)) { queueAdd(t, o.value("src", ""), o.value("frame", ""), o.value("title", ""), o.contains("dur") && o["dur"].is_number() ? o["dur"].get<double>() : 0.0); return S_OK; }
       openPickerFor(t, {{"frameUrl", o.value("frame", "")}, {"directUrl", o.value("src", "")}, {"title", o.value("title", "")}});
     } else if (type == "videos") {
       t->frameVideos[o.value("frame", "")] = std::max(0, std::min(100, o.value("n", 0)));
@@ -1691,6 +1961,7 @@ static void wireTab(Tab* t) {
         }
       pushState();
     }
+    } catch (const std::exception&) {}
     return S_OK;
   })), &t->msgTok);
   // keys
@@ -1774,7 +2045,7 @@ static json popupData() {
   return {{"kind", g_popKind}, {"theme", g_settings.value("theme", "SYSTEM")}, {"start", st}, {"host", host}, {"secure", startsWith(url, "https:")},
           {"favicon", st ? "" : t->favicon}, {"blocked", t ? t->blocked : 0}, {"hidden", t ? t->hidden : 0}, {"shieldsDown", t && shieldsDown(t)},
           {"adMode", mode()}, {"httpsOnly", g_settings.value("httpsOnly", true)}, {"antiFinger", g_settings.value("antiFinger", false)},
-          {"block3p", g_settings.value("block3p", false)}, {"scriptsOff", inList("scriptsOff", host)}, {"cookieGuard", g_settings.value("cookieGuard", false)}, {"rejectCookies", g_settings.value("rejectCookies", true)}, {"trusted", !host.empty() && isTrusted(host)}, {"forget", inList("forgetSites", host)},
+          {"block3p", g_settings.value("block3p", false)}, {"scriptsOff", inList("scriptsOff", host)}, {"multi", g_settings.value("multiMode", false)}, {"cookieGuard", g_settings.value("cookieGuard", false)}, {"rejectCookies", g_settings.value("rejectCookies", true)}, {"trusted", !host.empty() && isTrusted(host)}, {"forget", inList("forgetSites", host)},
           {"passwords", g_settings.value("savePasswords", false) && !g_private}, {"private", g_private}, {"privateMode", g_settings.value("private", false)},
           {"closed", (int)g_closed.size()}, {"extensions", ext}, {"zoom", t ? (int)(t->zoom * 100 + 0.5) : 100}};
 }
@@ -1899,6 +2170,12 @@ static void menuAction(int cmd) {
     case 122: if (t && t->wv) t->wv->OpenDevToolsWindow(); break;
     case 123: if (g_torCc.empty()) launchSelf(L"--window"); else notice("Open new windows from your normal Speed Force window."); break;
     case 127: newTab(kLensUrl); break;
+    case 129:
+      g_settings["multiMode"] = !g_settings.value("multiMode", false);
+      saveSettings();
+      applyMultiMode();
+      notice(g_settings.value("multiMode", false) ? "Multiple download mode is on: the button on a video adds it to the list." : "Multiple download mode is off.");
+      break;
     case 128:
       if (t && isHttp(t->url) && !isStart(t->url) && hostOf(t->url) != "sf.diag") newTab(diagUrl(t->url, "", t->lastStatus));
       else notice("Open the page that does not load, then use this.", nullptr);
@@ -1958,7 +2235,7 @@ static void handleUi(const json& m) {
   else if (c == "panel") { g_panelCss = A(0).get<double>(); layout(); ret(); }
   else if (c == "go") {
     string u = toUrlOrSearch(A(0).get<string>(), searchEngines().at(g_settings.value("engine", "DuckDuckGo")));
-    if (!u.empty() && t) { loadTab(t, u); if (t->ctl) t->ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
+    if (!u.empty() && t) { t->adSince = 0; loadTab(t, u); if (t->ctl) t->ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
     ret();
   }
   else if (c == "searchWith") { string q = t ? searchQueryOf(t->url) : ""; auto it = searchEngines().find(A(0).get<string>()); if (!q.empty() && it != searchEngines().end()) loadTab(t, it->second + urlEncode(q)); ret(); }
@@ -2023,6 +2300,9 @@ static void handleUi(const json& m) {
         wstring bat = g_data + L"\\sf-update.cmd";
         writeFile(bat, "@echo off\r\nping -n 3 127.0.0.1 >nul\r\n\"" + U8(setup) + "\" /S /D=" + U8(g_exe) + "\r\nstart \"\" \"" + U8(g_exeFile) + "\"\r\ndel \"%~f0\"\r\n");
         wstring cmd = L"cmd.exe /c \"" + bat + L"\"";
+#ifdef SF_TEST
+        if (!g_testPrefix.empty()) { g_testLog += "update would run: " + readFile(bat) + "\n"; DeleteFileW(bat.c_str()); ret(); return; }
+#endif
         STARTUPINFOW si{sizeof si}; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
         if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
@@ -2081,6 +2361,72 @@ static void handleUi(const json& m) {
     });
   }
   else if (c == "ytEnqueue") { string nid = enqueueVideo(A(0)); sendUi("panel", "downloads"); ret(nid); }
+  else if (c == "ytPlaylist") {  // one press: every video of the playlist goes into the queue
+    json a = A(0), ctx = a.value("ctx", json::object());
+    string url = a.value("url", "");
+    bool merge = a.value("merge", false);
+    std::vector<string> cu;
+    for (auto& u : ctx.value("cookieUrls", json::array())) cu.push_back(u.get<string>());
+    makeCookieFile(cu, "list-" + randomId(), [=](wstring cookies) {
+      std::vector<string> args = {"-J", "--flat-playlist", "--playlist-items", "1:500"};
+      for (auto& x : commonArgs()) args.push_back(x);
+      args.push_back("--user-agent"); args.push_back(jstr(ctx, "userAgent"));
+      if (!jstr(ctx, "referer").empty()) { args.push_back("--referer"); args.push_back(ctx["referer"]); }
+      if (!jstr(ctx, "origin").empty()) { args.push_back("--add-header"); args.push_back("Origin:" + jstr(ctx, "origin")); }
+      if (!cookies.empty()) { args.push_back("--cookies"); args.push_back(U8(cookies)); }
+      args.push_back("--"); args.push_back(url);
+      runProcess(ytCommand(args), ytEnv(), nullptr, [=](RunResult rr) {
+        if (!cookies.empty()) DeleteFileW(cookies.c_str());
+        size_t start = rr.out.find('{');
+        json list = rr.code == 0 && start != string::npos ? json::parse(rr.out.substr(start), nullptr, false) : json();
+        if (!list.is_object() || !list.contains("entries") || !list["entries"].is_array() || list["entries"].empty()) {
+          replyUi(id, {{"ok", false}, {"error", rr.code == 0 ? string("This is not a playlist.") : shortError(rr.err.empty() ? rr.out : rr.err)}});
+          return;
+        }
+        int total = (int)list["entries"].size(), n = 0;
+        size_t width = std::max<size_t>(2, std::to_string(total).size());
+        string bid = randomId();
+        for (auto& e : list["entries"]) {
+          string name = e.is_object() && e.contains("title") && e["title"].is_string() ? e["title"].get<string>() : "Video";
+          string num = std::to_string(n + 1);
+          if (num.size() < width) num.insert(0, width - num.size(), '0');
+          enqueueVideo({{"url", url}, {"title", num + " " + name}, {"fileName", num + " " + name}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
+                        {"audioOnly", false}, {"entry", n + 1}, {"ctx", ctx}, {"batchId", bid}, {"batchOrder", n}, {"mergeOnDone", merge && total >= 2}});
+          n++;
+        }
+        sendUi("panel", "downloads");
+        replyUi(id, {{"ok", true}, {"count", n}});
+      });
+    });
+  }
+  else if (c == "queueRemove") {
+    string qid = A(0).get<string>();
+    json left = json::array();
+    for (auto& q : g_queue) if (q.value("id", "") != qid) left.push_back(q);
+    g_queue = left;
+    pushState();
+    ret();
+  }
+  else if (c == "queueClear") { g_queue = json::array(); pushState(); ret(); }
+  else if (c == "queueStart") {  // download everything in the list, best quality; merge into one when asked
+    bool merge = A(0).is_boolean() && A(0).get<bool>() && g_queue.size() >= 2;
+    string bid = randomId();
+    int n = 0;
+    int part = 0, total = (int)g_queue.size();
+    for (auto& q : g_queue) {
+      if (q.value("url", "").empty()) continue;  // still being looked for
+      string ref = q.value("referer", "");
+      string num = std::to_string(++part);
+      if (num.size() < 2) num = "0" + num;
+      string fileName = total > 1 ? num + " " + q.value("title", "video") : q.value("title", "video");
+      enqueueVideo({{"url", q.value("url", "")}, {"title", fileName}, {"fileName", fileName}, {"format", "bv*+ba/b"}, {"label", "Best quality"}, {"audioOnly", false},
+                    {"entry", 1}, {"ctx", ref.empty() ? json::object() : json{{"referer", ref}}}, {"batchId", bid}, {"batchOrder", n}, {"mergeOnDone", merge}});
+      n++;
+    }
+    g_queue = json::array();
+    pushState();
+    ret(n);
+  }
   else if (c == "enqueueBatch") {
     json req = A(0);
     json urls = req.value("urls", json::array());
@@ -2110,20 +2456,10 @@ static void handleUi(const json& m) {
                  {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", "Merging " + std::to_string(files.size()) + " videos…"}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
       DownloadItem md; md.j = mj; g_dl.insert(g_dl.begin(), md); sendDownloads();
       std::thread([mid, files] {
-        wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work);
-        wstring listPath = work + L"\\concat.txt";
-        string txt;
-        for (auto& fp : files) { string u = U8(fp), esc; for (char ch : u) { if (ch == '\'') esc += "'\\''"; else esc += ch; } txt += "file '" + esc + "'\r\n"; }
-        writeFile(listPath, txt); makeDirs(saveFolder());
+        wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work); makeDirs(saveFolder());
         wstring out = uniquePath(saveFolder(), L"Merged_" + W(mid) + L".mp4");
-        wstring ff = g_engine + L"\\ffmpeg.exe";
-        wstring cmd = L"\"" + ff + L"\" -hide_banner -loglevel error -y -f concat -safe 0 -i \"" + listPath + L"\" -c copy -movflags +faststart \"" + out + L"\"";
-        STARTUPINFOW si{sizeof si}; si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{}; DWORD code = 1;
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-          WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        }
-        DeleteFileW(listPath.c_str()); RemoveDirectoryW(work.c_str());
+        DWORD code = mergeVideos(files, out, work + L"\\concat.txt") ? 0 : 1;
+        RemoveDirectoryW(work.c_str());
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         double sz = (code == 0 && GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) ? (double)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
         postUi([mid, code, out, sz] {
@@ -2165,6 +2501,7 @@ static void handleUi(const json& m) {
     for (auto it = ch.begin(); it != ch.end(); ++it) g_settings[it.key()] = it.value();
     saveSettings();
     if (ch.contains("antiFinger")) { for (auto& x : g_tabs) applyFingerprint(x.get()); notice("Fingerprint setting changed. Reload pages to use it.", t ? json({{"label", "Reload"}, {"reload", t->id}}) : json(nullptr)); }
+    if (ch.contains("multiMode")) applyMultiMode();
     if (ch.contains("rejectCookies")) { reinstallScript(); notice("Cookie banner setting changed. Reload pages to use it.", t ? json({{"label", "Reload"}, {"reload", t->id}}) : json(nullptr)); }
     if (ch.contains("cookieGuard") && g_settings.value("cookieGuard", false)) { for (auto& x : g_tabs) guardNote(x.get(), x->url); notice("Cookie guard is on: a site\'s cookies are deleted when you close it. Add sites you stay signed in to under Shields.", nullptr); }
     if (ch.contains("block3p")) notice("Cookie setting changed. Close and reopen Speed Force to use it.", nullptr);
@@ -2266,6 +2603,40 @@ static void handleKey(const string& cmd) {
   }
 }
 
+/** Closes background advert tabs older than the limit (the one you look at goes once you leave it). Their sites'
+ *  cookies and history lines go too, unless you trust the site or have it open yourself. */
+static void closeExpiredAdTabs() {
+  ULONGLONG limit = (ULONGLONG)std::max(2, g_settings.value("adTabSeconds", 600)) * 1000, now = nowMs();
+  std::vector<int> due;
+  for (auto& t : g_tabs) if (t.get() != g_cur && t->adSince && now - t->adSince >= limit) due.push_back(t->id);
+  if (due.empty()) return;
+  std::set<string> gone;
+  for (int id : due) {
+    Tab* t = tabById(id);
+    if (!t) continue;
+    std::set<string> sites = t->visited;
+    if (isHttp(t->url)) sites.insert(hostOf(t->url));
+    if (t->wv) t->wv->ExecuteScript(L"try{localStorage.clear();sessionStorage.clear()}catch(e){}", nullptr);
+    for (auto& h : sites) {
+      bool open = false;
+      for (auto& x : g_tabs) if (!x->adSince && sameSite(x->url, "https://" + h + "/")) open = true;
+      if (open || isTrusted(h)) continue;
+      siteCookies("https://" + h + "/", true, [](int) {});
+      siteCookies("http://" + h + "/", true, [](int) {});
+      gone.insert(h);
+    }
+    size_t closedBefore = g_closed.size();
+    closeTab(t);
+    if (g_closed.size() > closedBefore) g_closed.pop_back();  // not offered under "reopen closed tab" either
+  }
+  if (!gone.empty()) {
+    json keep = json::array();
+    for (auto& h : readList(L"history.json")) if (!gone.count(hostOf(h.value("u", "")))) keep.push_back(h);
+    writeFile(g_data + L"\\history.json", keep.dump());
+  }
+  notice(due.size() == 1 ? "Closed an advert tab." : "Closed " + std::to_string(due.size()) + " advert tabs.");
+}
+
 static void saveTabsNow() {
   if (g_secondary) return;
   if (g_settings.value("private", false) || !g_settings.value("restoreTabs", true)) { writeFile(g_data + L"\\tabs.json", "{}"); return; }
@@ -2273,7 +2644,7 @@ static void saveTabsNow() {
   int cur = 0;
   for (auto& t : g_tabs) {
     string url = !t->pending.empty() ? t->pending : t->url;
-    if (isHttp(url) && !isStart(url) && !isLensPage(t->lens, url) && hostOf(url) != "sf.diag" && u.size() < 50) {
+    if (isHttp(url) && !isStart(url) && !isLensPage(t->lens, url) && hostOf(url) != "sf.diag" && u.size() < 50 && (!t->adSince || t.get() == g_cur)) {
       if (t.get() == g_cur) cur = (int)u.size();
       u.push_back(url);
       ts.push_back(t->lastUsed);
@@ -2326,11 +2697,49 @@ static void capturePng(ICoreWebView2* wv, const wstring& file) {
 }
 static int g_testStep = 0;
 static std::vector<string> g_testUrls;
-static wstring g_testPrefix;
-static string g_testLog;
+static wstring g_testPlanVar = L"SF_PLAN";
+/** SF_PLAN=<file>: a JSON list of steps {"at":tick, "ui"|"page":script, "cmd":{...}, "url":address, "snap":name, "quit":true}. */
+static bool runPlan(int step) {
+  wchar_t file[MAX_PATH] = {};
+  if (!GetEnvironmentVariableW(g_testPlanVar.c_str(), file, MAX_PATH)) return false;
+  static json plan = json::parse(readFile(file), nullptr, false);
+  auto flush = [] { writeFile(g_testPrefix + L"log.txt", g_testLog); };
+  for (auto& p : plan) {
+    if (p.value("at", -1) != step) continue;
+    if (p.value("gesture", false) && g_cur) g_cur->lastGesture = nowMs();  // stands for a real tap
+    for (const char* where : {"ui", "page", "pop"}) {
+      if (!p.contains(where)) continue;
+      ICoreWebView2* wv = string(where) == "ui" ? g_ui_wv.p : string(where) == "pop" ? g_popWv.p : (g_cur && g_cur->wv ? g_cur->wv.p : nullptr);
+      if (!wv) { g_testLog += "step " + std::to_string(step) + " no " + where + " view\n"; continue; }
+      string tag = std::to_string(step) + " " + where;
+      wv->ExecuteScript(W(p[where].get<string>()).c_str(), H2(ICoreWebView2ExecuteScriptCompletedHandler, HRESULT, LPCWSTR, ([tag](HRESULT, LPCWSTR r) -> HRESULT {
+        if (r && wcscmp(r, L"null")) { g_testLog += "eval " + tag + " " + U8(r) + "\n"; writeFile(g_testPrefix + L"log.txt", g_testLog); }
+        return S_OK;
+      })));
+    }
+    if (p.contains("cmd")) handleUi(p["cmd"]);
+    if (p.contains("url") && g_cur) loadTab(g_cur, p["url"].get<string>());
+    if (p.contains("snap")) {
+      wstring n = W(p["snap"].get<string>());
+      if (g_ui_wv) capturePng(g_ui_wv.p, g_testPrefix + n + L"-ui.png");
+      if (g_cur && g_cur->wv) capturePng(g_cur->wv.p, g_testPrefix + n + L"-page.png");
+      if (g_popOpen && g_popCtl) {
+        RECT pr{}, cr{}; g_popCtl->get_Bounds(&pr); GetClientRect(g_hwnd, &cr);
+        g_testLog += "popup open " + g_popKind + " at " + std::to_string(pr.left) + "," + std::to_string(pr.top) + " size " + std::to_string(pr.right - pr.left) + "x" + std::to_string(pr.bottom - pr.top) + " window " + std::to_string(cr.right) + "x" + std::to_string(cr.bottom) + "\n";
+      } else g_testLog += "popup closed\n";
+      g_testLog += "snap " + U8(n) +  " url=" + (g_cur ? g_cur->url : "") + " tabs=" + std::to_string(g_tabs.size()) + " cur=" + std::to_string(g_cur ? g_cur->id : 0) + "\n";
+      for (auto& x : g_tabs) g_testLog += "  tab " + std::to_string(x->id) + " opener=" + std::to_string(x->openerId) + " " + x->url + "\n";
+      for (auto& d : g_dl) g_testLog += "  dl " + d.j.dump() + "\n";
+    }
+    if (p.value("quit", false)) { flush(); PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }
+    flush();
+  }
+  return true;
+}
 static void testTick() {
   g_testStep++;
   int step = g_testStep;
+  if (runPlan(step)) return;
   wchar_t pop[8] = {};
   if (GetEnvironmentVariableW(L"SF_POPUP", pop, 8)) {
     static const char* kinds[] = {"menu", "site", "shields"};
@@ -2405,7 +2814,7 @@ static void createUi() {
     })), &tk);
     g_ui_wv->add_NavigationCompleted(H2(ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*, ([](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
       static bool first = true;
-      if (first) { first = false; g_uiReady = true; createPopup([] { for (auto& h : g_settings.value("forgetPending", json::array())) siteCookies("https://" + h.get<string>() + "/", true, [](int) {}); g_settings["forgetPending"] = json::array(); guardAtStart(); if (g_settings.value("lensDirty", false)) { forgetLensTraces(); g_settings["lensDirty"] = false; saveSettings(); } startBrowsing(g_argUrl); layout(); }); }
+      if (first) { first = false; g_uiReady = true; createPopup([] { for (auto& h : g_settings.value("forgetPending", json::array())) siteCookies("https://" + h.get<string>() + "/", true, [](int) {}); g_settings["forgetPending"] = json::array(); guardAtStart(); if (g_settings.value("lensDirty", false)) { forgetLensTraces(); g_settings["lensDirty"] = false; saveSettings(); } startBrowsing(g_argUrl); layout(); if (g_updateNotice.is_object()) sendUi("notice", g_updateNotice); }); }
       return S_OK;
     })), &tk);
     c->add_AcceleratorKeyPressed(H2(ICoreWebView2AcceleratorKeyPressedEventHandler, ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs*, ([](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* a) -> HRESULT {
@@ -2491,10 +2900,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       else if (w == 3) {
         // every 10 s: tabs that were not looked at for a minute go to sleep (they keep their page, use almost no memory)
         ULONGLONG now = nowMs();
-        for (auto& t : g_tabs) if (t.get() != g_cur && t->wv && !t->suspended && t->hiddenSince && now - t->hiddenSince > 60000) {
+        for (auto& t : g_tabs) if (t.get() != g_cur && t->wv && !t->awake && !t->suspended && t->hiddenSince && now - t->hiddenSince > 60000) {
           if (auto w19 = t->wv.as<ICoreWebView2_19>(IID_ICoreWebView2_19)) w19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
           suspendTab(t.get());
         }
+        closeExpiredAdTabs();
         if (g_statsDirty && now - g_statsDirty > 5000) { g_statsDirty = 0; writeFile(g_data + L"\\stats.json", g_stats.dump()); }
       }
       return 0;
@@ -2506,6 +2916,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CLOSE: {
       bool running = false;
       for (auto& d : g_dl) { string s = d.j.value("status", ""); if (s == "RUNNING") running = true; }
+      
+#ifdef SF_TEST
+      if (!g_testPrefix.empty()) running = false;
+#endif
       if (running && MessageBoxW(h, L"Downloads are still running. They continue the next time you open Speed Force.", APP_NAME, MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
       {
         json pending = json::array();
@@ -2639,12 +3053,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int show) {
   g_hwnd = CreateWindowExW(0, wc.lpszClassName, !g_torCc.empty() ? L"Speed Force (Tor)" : g_private ? L"Speed Force (Private)" : APP_NAME, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 840, nullptr, nullptr, inst, nullptr);
   { COLORREF none = 0xFFFFFFFE; DwmSetWindowAttribute(g_hwnd, 34, &none, sizeof none); }
   SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+#ifdef SF_TEST
+  if (GetEnvironmentVariableW(L"SF_SHOT", nullptr, 0)) { SetWindowPos(g_hwnd, nullptr, -4000, 0, 1280, 840, SWP_NOZORDER | SWP_NOACTIVATE); show = SW_SHOWNOACTIVATE; }
+#endif
   ShowWindow(g_hwnd, show);
-  SetTimer(g_hwnd, 3, 10000, nullptr);
+  SetTimer(g_hwnd, 3, g_settings.value("adTabSeconds", 600) < 20 ? 1000 : 10000, nullptr);
 #ifdef SF_TEST
   wchar_t shot[MAX_PATH] = {};
   if (GetEnvironmentVariableW(L"SF_SHOT", shot, MAX_PATH)) {
     g_testPrefix = shot;
+    if (!g_torCc.empty() && GetEnvironmentVariableW(L"SF_PLAN_TOR", nullptr, 0)) { g_testPlanVar = L"SF_PLAN_TOR"; g_testPrefix += L"tor-"; }
     wchar_t urls[2000] = {};
     GetEnvironmentVariableW(L"SF_URL", urls, 2000);
     for (auto& u : split(U8(urls), ',')) if (!u.empty()) g_testUrls.push_back(u);

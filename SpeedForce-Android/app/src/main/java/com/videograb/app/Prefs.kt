@@ -71,6 +71,12 @@ object Prefs {
     /** Separate "Reel download" plugin: batch highest-quality downloads + FFmpeg merge + background tabs. */
     var reelPlugin by pref("reelPlugin", false)
     var reelBgTabs by pref("reelBgTabs", false)
+    /** Multiple download mode: video buttons collect into a list; popups open in the background and stay "watched". */
+    var multiMode by pref("multiMode", false)
+    /** Seconds after which a background tab on another site (an advert page) closes by itself. */
+    var adTabSeconds: Int
+        get() = sp.getInt("adTabSeconds", 600)
+        set(v) = sp.edit().putInt("adTabSeconds", v).apply()
     fun trustedSites(): Set<String> = sp.getStringSet("trustedSites", emptySet())!!.toSet()
     fun setTrusted(host: String, on: Boolean) {
         sp.edit().putStringSet("trustedSites", if (on) trustedSites() + host else trustedSites() - host).apply()
@@ -197,4 +203,12 @@ object Prefs {
     }
 
     fun clearHistory() = sp.edit().remove("history").apply()
+
+    /** Removes history lines of these sites. */
+    fun forgetHistory(hosts: Set<String>) {
+        val arr = JSONArray()
+        history().filter { com.videograb.app.util.UrlUtils.host(it.second) !in hosts }
+            .forEach { arr.put(JSONObject().put("t", it.first).put("u", it.second)) }
+        sp.edit().putString("history", arr.toString()).apply()
+    }
 }

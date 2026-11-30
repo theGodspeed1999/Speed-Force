@@ -10,7 +10,7 @@ import java.net.URL
  */
 object StreamProbe {
     class Quality(val height: Int, val bandwidth: Long)
-    class Result(val qualities: List<Quality>, val durationSec: Int, val sizeBytes: Long)
+    class Result(val qualities: List<Quality>, val durationSec: Int, val sizeBytes: Long, val seconds: Double = 0.0)
 
     /** Null when the address doesn't answer like a video. */
     fun probe(url: String, ctx: RequestContext, durationHint: Int): Result? = try {
@@ -38,8 +38,17 @@ object StreamProbe {
         val c = open(url, ctx)
         try {
             if (c.responseCode !in 200..299) return null
-            val bytes = c.inputStream.use { it.readNBytes(2_000_000) }
-            return String(bytes)
+            // read by hand: InputStream.readNBytes is missing before Android 13
+            val out = java.io.ByteArrayOutputStream()
+            c.inputStream.use { input ->
+                val piece = ByteArray(8192)
+                while (out.size() < 2_000_000) {
+                    val n = input.read(piece)
+                    if (n < 0) break
+                    out.write(piece, 0, n)
+                }
+            }
+            return String(out.toByteArray())
         } finally {
             c.disconnect()
         }
@@ -52,11 +61,11 @@ object StreamProbe {
             // Only one quality: its size is about (first piece) x (number of pieces)
             val first = playlist.firstSegment?.let { resolve(url, it) }
             val piece = first?.let { contentLength(it, ctx) } ?: 0L
-            return Result(emptyList(), playlist.durationSec, piece * playlist.segments)
+            return Result(emptyList(), playlist.durationSec, piece * playlist.segments, playlist.seconds)
         }
         val lowest = playlist.variants.minByOrNull { it.bandwidth }!!
-        val duration = text(resolve(url, lowest.uri), ctx)?.let { parsePlaylist(it)?.durationSec } ?: 0
-        return Result(playlist.variants.map { Quality(it.height, it.bandwidth) }, duration, 0)
+        val inner = text(resolve(url, lowest.uri), ctx)?.let { parsePlaylist(it) }
+        return Result(playlist.variants.map { Quality(it.height, it.bandwidth) }, inner?.durationSec ?: 0, 0, inner?.seconds ?: 0.0)
     }
 
     private fun probeFile(url: String, ctx: RequestContext, durationHint: Int): Result? {
@@ -86,7 +95,7 @@ object StreamProbe {
     private fun resolve(base: String, relative: String): String = URL(URL(base), relative).toString()
 
     class Variant(val uri: String, val height: Int, val bandwidth: Long)
-    class Playlist(val variants: List<Variant>, val durationSec: Int, val segments: Int, val firstSegment: String?)
+    class Playlist(val variants: List<Variant>, val durationSec: Int, val segments: Int, val firstSegment: String?, val seconds: Double = 0.0)
 
     private val bandwidth = Regex("""(?:^|[:,])BANDWIDTH=(\d+)""")
     private val resolution = Regex("""RESOLUTION=(\d+)x(\d+)""")
@@ -112,7 +121,7 @@ object StreamProbe {
                 if (first == null) first = lines.drop(i + 1).firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
             }
         }
-        return Playlist(variants, seconds.toInt(), segments, first)
+        return Playlist(variants, seconds.toInt(), segments, first, seconds)
     }
 
     /** Picker rows for what [probe] found. [heightHint]: picture size when the stream itself doesn't list any. */

@@ -112,6 +112,27 @@ object Engine {
         list
     }
 
+    const val PLAYLIST_MAX = 500
+
+    /** All videos of a playlist, by name, without looking into each one (fast even for long lists). */
+    suspend fun listPlaylist(context: Context, url: String, ctx: RequestContext): List<String> = withContext(Dispatchers.IO) {
+        if (!awaitReady()) throw IllegalStateException("Download engine failed to start: $initError")
+        val req = YoutubeDLRequest(url)
+        req.addOption("-J")
+        req.addOption("--flat-playlist")
+        req.addOption("--no-warnings")
+        req.addOption("--playlist-items", "1:$PLAYLIST_MAX")
+        req.addOption("--socket-timeout", "20")
+        val cookies = cookieFile(context, "list-" + System.nanoTime())
+        applyContext(req, ctx, cookies)
+        val resp = try {
+            YoutubeDL.getInstance().execute(req, null, null)
+        } finally {
+            cookies.delete()
+        }
+        FormatParser.playlistTitles(resp.out)
+    }
+
     /** The library only remembers the version after an update, so otherwise ask yt-dlp itself. */
     fun version(context: Context): String = try {
         YoutubeDL.getInstance().version(context)

@@ -64,6 +64,8 @@ interface TabListener {
     fun onInsecureFallback(tab: BrowserTab, httpUrl: String)
     fun onCertificateError(tab: BrowserTab, url: String)
     fun onTabCrashed(tab: BrowserTab)
+    /** A video button was tapped in multiple download mode. */
+    fun onVideoQueued(tab: BrowserTab, frameUrl: String, src: String, title: String, seconds: Double)
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -75,6 +77,10 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
     var canGoForward by mutableStateOf(false)
     var videoCount by mutableIntStateOf(0)
     var openerId: Int? = null
+    /** Opened in the background in multiple download mode: its page believes you are looking at it. */
+    var awake = false
+    /** When this tab went to another site in the background (0: not such a tab). It closes by itself later. */
+    var adSince = 0L
     var lastUsedAt: Long = System.currentTimeMillis()
     /** True while the page is on plain http:// (shown as a warning in the address bar). */
     var insecure by mutableStateOf(false)
@@ -170,7 +176,8 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         scriptHandler?.remove()
         // Runs in the main page AND every iframe, before the page's own scripts
-        scriptHandler = WebViewCompat.addDocumentStartJavaScript(webView, fullScript(context), setOf("*"))
+        val script = if (awake) awakeScript(context) + "\n" + fullScript(context) else fullScript(context)
+        scriptHandler = WebViewCompat.addDocumentStartJavaScript(webView, script, setOf("*"))
     }
 
     fun applySettings() {
@@ -235,6 +242,23 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
     var pendingUrl: String? = null
         private set
 
+    /** Back history of a tab that was put to sleep, given back when it wakes. */
+    private var asleep: android.os.Bundle? = null
+
+    /** A sleeping copy of this tab: same address and history, no live page (which is what costs memory). */
+    fun sleepInto(copy: BrowserTab) {
+        val state = android.os.Bundle()
+        webView.saveState(state)
+        copy.loadLater(pendingUrl ?: url)
+        copy.asleep = state
+        copy.title = title
+        copy.thumb = thumb
+        copy.lastUsedAt = lastUsedAt
+        copy.openerId = openerId
+        copy.visited.addAll(visited)
+        if (desktop) copy.desktop = true
+    }
+
     fun loadLater(target: String) {
         pendingUrl = target
         url = target
@@ -242,7 +266,13 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
     }
 
     fun loadPending() {
-        pendingUrl?.let { load(it) }
+        val state = asleep
+        asleep = null
+        val target = pendingUrl ?: return
+        if (state != null && webView.restoreState(state) != null) {
+            pendingUrl = null
+            lastTouchAt = System.currentTimeMillis()
+        } else load(target)
     }
 
     /**
@@ -282,7 +312,7 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         val page = currentUrl
         main.post {
             streams.add(0, SniffedStream(url, kind, referer ?: page, ua, page))
-            while (streams.size > 40) streams.removeAt(streams.size - 1)
+            while (streams.size > 200) streams.removeAt(streams.size - 1)
         }
     }
 
@@ -302,7 +332,10 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
                 val now = System.currentTimeMillis()
                 if (now - lastVideoTap < 1500) return // a page can't spam the picker
                 lastVideoTap = now
-                listener.onVideoTapped(this, o.optString("frame"), o.optString("src"), o.optString("title"), o.optDouble("dur", 0.0).let { if (it.isNaN() || it.isInfinite()) 0 else it.toInt() }, o.optInt("p"))
+                val seconds = o.optDouble("dur", 0.0).let { if (it.isNaN() || it.isInfinite()) 0 else it.toInt() }
+                val exact = o.optDouble("dur", 0.0).let { if (it.isNaN() || it.isInfinite()) 0.0 else it }
+                if (Prefs.multiMode) listener.onVideoQueued(this, o.optString("frame"), o.optString("src"), o.optString("title"), exact)
+                else listener.onVideoTapped(this, o.optString("frame"), o.optString("src"), o.optString("title"), seconds, o.optInt("p"))
             }
             "videos" -> {
                 frameVideos[o.optString("frame")] = o.optInt("n").coerceIn(0, 100)
@@ -658,9 +691,18 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         val tappedLink = hit.extra?.takeIf { hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE }
         val child = listener.newPopupTab()
         child.openerId = this.id
+        // multiple download mode: it opens behind, even an advert page, and must think it is being watched
+        val multi = Prefs.multiMode
+        if (multi) {
+            child.awake = true
+            child.installScript()
+        }
         child.popupGate = { u ->
             val tapped = tappedLink != null && UrlUtils.dedupeKey(u) == UrlUtils.dedupeKey(tappedLink)
-            val wanted = AdFilter.mode == AdMode.OFF || (!AdFilter.isAd(u) && (UrlUtils.sameSite(u, opener) || tapped))
+            val wanted = AdFilter.mode == AdMode.OFF || (multi && AdFilter.classify(u) != AdClass.TRACKER) ||
+                (!AdFilter.isAd(u) && (UrlUtils.sameSite(u, opener) || tapped))
+            // another site opened behind you (or anything such a tab opens) is on the clock
+            if (wanted && multi && (adSince > 0 || !UrlUtils.sameSite(u, opener))) child.adSince = System.currentTimeMillis()
             main.post {
                 if (wanted) listener.showPopupTab(child)
                 else {
@@ -730,6 +772,7 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
 
     /** A tab you aren't looking at must not keep playing big videos: they use up the phone's memory. */
     fun pause() {
+        if (awake && Prefs.multiMode) return // its countdown has to keep running
         webView.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
         webView.onPause()
     }
@@ -756,5 +799,9 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
             script ?: context.assets.open("detect.js").bufferedReader().use { it.readText() }.also { script = it }
 
         fun fullScript(context: Context) = AdFilter.jsConfig() + detectScript(context)
+
+        @Volatile private var awakeText: String? = null
+        private fun awakeScript(context: Context): String =
+            awakeText ?: context.assets.open("awake.js").bufferedReader().use { it.readText() }.also { awakeText = it }
     }
 }

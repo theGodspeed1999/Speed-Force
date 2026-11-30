@@ -114,6 +114,49 @@ object DownloadManager {
         return created
     }
 
+    /** A whole playlist: every video is queued at once, numbered in playlist order; optionally joined at the end. */
+    fun enqueuePlaylist(url: String, titles: List<String>, ctx: RequestContext, merge: Boolean): Int {
+        if (titles.isEmpty()) return 0
+        val batchId = UUID.randomUUID().toString().take(8)
+        val width = maxOf(2, titles.size.toString().length)
+        val created = titles.mapIndexed { idx, name ->
+            DownloadItem(
+                id = UUID.randomUUID().toString().take(12), url = url,
+                title = (idx + 1).toString().padStart(width, '0') + " " + name.take(70),
+                format = "bv*+ba/b", formatLabel = "Best quality", audioOnly = false, entryIndex = idx + 1,
+                ctx = ctx, batchId = batchId, batchOrder = idx, mergeOnDone = merge && titles.size >= 2,
+            )
+        }
+        edit { created.reversed() + it }
+        pump()
+        return created.size
+    }
+
+    /** The multiple download list: each video keeps the address and headers it was found with. */
+    fun enqueueQueued(videos: List<QueuedVideo>, merge: Boolean): Int {
+        val ready = videos.filter { it.url.isNotEmpty() && it.ctx != null }
+        if (ready.isEmpty()) return 0
+        val batchId = UUID.randomUUID().toString().take(8)
+        val created = ready.mapIndexed { idx, v ->
+            DownloadItem(
+                id = UUID.randomUUID().toString().take(12),
+                url = v.url,
+                // videos of one series often share a page title: the number keeps their files apart
+                title = if (ready.size > 1) "${v.title.take(70)} ${idx + 1}" else v.title,
+                format = "bv*+ba/b",
+                formatLabel = "Best quality",
+                audioOnly = false,
+                ctx = v.ctx!!,
+                batchId = batchId,
+                batchOrder = idx,
+                mergeOnDone = merge && ready.size >= 2,
+            )
+        }
+        edit { created.reversed() + it }
+        pump()
+        return created.size
+    }
+
     fun mergeCompleted() {
         val done = _items.value.filter { it.status == Status.DONE && !it.direct && !it.audioOnly && it.savedUri.isNotEmpty() }.reversed()
         if (done.size >= 2) mergeItems(done, "Merged (${done.size} videos)")

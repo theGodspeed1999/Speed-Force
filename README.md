@@ -29,6 +29,8 @@ runtime, which most Windows 10 and 11 PCs already have.
   protection off for a single site.
 - **Stops popups and forced redirects**, and keeps a log of what it stopped.
 - **Downloads videos** with a choice of quality, and **downloads other files** too. On Android, the Download button appears only on a video while it is playing.
+- **Download whole playlist:** when a link or page holds several videos, one button downloads all of them (up to 500) and can join them into one MP4. Copy-protected videos cannot be downloaded.
+- **Multiple download mode** (switch it on from the menu): the video button becomes **Add to list**; download the whole list at once and, if you like, join it into one video. Links you tap open in background tabs that keep running as if you were watching them, so waiting timers keep counting. A background tab that went to another site closes by itself after 10 minutes, and its cookies and history entries are removed.
 - **Tries the secure (https) version** of a site first.
 - **Rejects cookie banners** for you where they offer it, and never presses Accept.
 - **Cookie guard** (off until you turn it on): deletes a site's cookies when you close it, except on sites you trust.
