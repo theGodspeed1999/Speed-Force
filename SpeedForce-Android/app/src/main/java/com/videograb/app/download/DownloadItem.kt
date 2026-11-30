@@ -30,7 +30,6 @@ data class DownloadItem(
     val direct: Boolean = false,
     val batchId: String = "",
     val batchOrder: Int = 0,
-    val mergeOnDone: Boolean = false,
 ) {
     val isActive get() = status == Status.QUEUED || status == Status.RUNNING
 
@@ -39,7 +38,7 @@ data class DownloadItem(
         put("formatLabel", formatLabel); put("audioOnly", audioOnly); put("entry", entryIndex)
         put("status", status.name); put("percent", percent.toDouble()); put("sizeText", sizeText)
         put("error", error); put("savedUri", savedUri); put("createdAt", createdAt); put("single", singleConnection); put("direct", direct)
-        put("batchId", batchId); put("batchOrder", batchOrder); put("mergeOnDone", mergeOnDone)
+        put("batchId", batchId); put("batchOrder", batchOrder)
         put("referer", ctx.referer ?: ""); put("ua", ctx.userAgent ?: ""); put("origin", ctx.origin ?: "")
         put("cookies", JSONObject(ctx.cookies as Map<*, *>))
         put("lang", ctx.acceptLanguage ?: "")
@@ -65,7 +64,7 @@ data class DownloadItem(
                 status = st, percent = o.optDouble("percent", 0.0).toFloat(), sizeText = o.optString("sizeText"),
                 error = o.optString("error"), savedUri = o.optString("savedUri"), createdAt = o.optLong("createdAt"),
                 singleConnection = o.optBoolean("single"), direct = o.optBoolean("direct"),
-                batchId = o.optString("batchId"), batchOrder = o.optInt("batchOrder"), mergeOnDone = o.optBoolean("mergeOnDone"),
+                batchId = o.optString("batchId"), batchOrder = o.optInt("batchOrder"),
             )
         }
     }

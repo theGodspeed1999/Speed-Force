@@ -18,7 +18,7 @@
 #include "tor.h"
 
 #define APP_NAME L"Speed Force"
-#define SF_VERSION "1.5.6"
+#define SF_VERSION "1.5.7"
 static const char* kStartUrl = "https://sf.start/";
 // The image search page is ours (assets\lens), shown under Lens' own address: Lens refuses uploads that come from elsewhere.
 static const char* kLensUrl = "https://lens.google.com/speedforce/";
@@ -1203,92 +1203,6 @@ static void makeCookieFile(const std::vector<string>& urls, const string& name, 
   (*step)();
 }
 
-// ---- joining videos ----
-// ffmpeg, hidden; [log] gets what it printed
-static DWORD runFfmpeg(const wstring& args, string* log = nullptr) {
-  wstring cmd = L"\"" + g_engine + L"\\ffmpeg.exe\" -hide_banner " + args;
-  SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-  HANDLE r = nullptr, w = nullptr;
-  if (!CreatePipe(&r, &w, &sa, 0)) return 1;
-  SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
-  STARTUPINFOW si{sizeof si};
-  si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES; si.wShowWindow = SW_HIDE;
-  si.hStdOutput = w; si.hStdError = w;
-  PROCESS_INFORMATION pi{};
-  BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-  CloseHandle(w);
-  DWORD code = 1;
-  if (ok) {
-    char b[4096]; DWORD n;
-    while (ReadFile(r, b, sizeof b, &n, nullptr) && n) if (log && log->size() < 200000) log->append(b, n);
-    WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-  }
-  CloseHandle(r);
-  return code;
-}
-
-struct ClipInfo { int w = 0, h = 0; double seconds = 0; string video, audio; };
-// what "ffmpeg -i file" says about a clip
-static ClipInfo clipInfo(const wstring& file) {
-  string log;
-  runFfmpeg(L"-i \"" + file + L"\"", &log);
-  ClipInfo c;
-  std::smatch m;
-  if (std::regex_search(log, m, std::regex("Duration: (\\d+):(\\d+):(\\d+\\.?\\d*)")))
-    c.seconds = std::stod(m[1]) * 3600 + std::stod(m[2]) * 60 + std::stod(m[3]);
-  if (std::regex_search(log, m, std::regex("Video: (\\w+)[^\\n]*?\\b([1-9]\\d{1,4})x([1-9]\\d{1,4})\\b"))) {
-    c.video = m[1].str() + " " + m[2].str() + "x" + m[3].str();
-    c.w = std::stoi(m[2]); c.h = std::stoi(m[3]);
-    // a copy also needs the same profile, pixel format and frame timing, or the joined file's clock breaks
-    size_t from = (size_t)m.position(0);
-    string line = log.substr(from, log.find('\n', from) - from);
-    std::smatch more;
-    for (const char* part : {"^Video: \\w+ \\(([^)/]+)\\)", "\\b(yuvj?[0-9a-z]+|nv12|gbrp[0-9a-z]*)\\b", "([\\d.]+k?) tbr", "([\\d.]+k?) tbn"})
-      if (std::regex_search(line, more, std::regex(part))) c.video += " " + more[1].str();
-      else c.video += " ?";
-  }
-  if (std::regex_search(log, m, std::regex("Audio: (\\w+)[^\\n]*?(\\d+) Hz, ([\\w.]+)")))
-    c.audio = m[1].str() + " " + m[2].str() + " " + m[3].str();
-  return c;
-}
-
-/** Joins [files] into [out]. Alike clips are copied as they are (fast, no quality lost); different ones are
- *  converted to the first clip's picture size, because a plain copy of those "works" but plays broken. */
-static bool mergeVideos(const std::vector<wstring>& files, const wstring& out, const wstring& listPath) {
-  std::vector<ClipInfo> info;
-  for (auto& f : files) info.push_back(clipInfo(f));
-  bool alike = true;
-  for (auto& c : info) alike = alike && c.video == info[0].video && c.audio == info[0].audio;
-  if (alike) {
-    string txt;
-    for (auto& fp : files) { string u = U8(fp), esc; for (char ch : u) { if (ch == '\'') esc += "'\\''"; else esc += ch; } txt += "file '" + esc + "'\r\n"; }
-    writeFile(listPath, txt);
-    DWORD code = runFfmpeg(L"-loglevel error -y -f concat -safe 0 -i \"" + listPath + L"\" -c copy -movflags +faststart \"" + out + L"\"");
-    DeleteFileW(listPath.c_str());
-    if (code == 0 && fileExists(out)) return true;
-    DeleteFileW(out.c_str());
-  }
-  int w = info[0].w / 2 * 2, h = info[0].h / 2 * 2;
-  if (w < 2 || h < 2) return false;
-  wstring args = L"-loglevel error -y";
-  for (auto& f : files) args += L" -i \"" + f + L"\"";
-  string size = std::to_string(w) + ":" + std::to_string(h), flt, join;
-  for (size_t i = 0; i < files.size(); i++) {
-    string n = std::to_string(i);
-    flt += "[" + n + ":v:0]scale=" + size + ":force_original_aspect_ratio=decrease,pad=" + size + ":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v" + n + "];";
-    // a clip without sound gets silence as long as itself, so the others keep theirs
-    if (!info[i].audio.empty()) flt += "[" + n + ":a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a" + n + "];";
-    else flt += "anullsrc=r=48000:cl=stereo,atrim=duration=" + std::to_string(info[i].seconds) + "[a" + n + "];";
-    join += "[v" + n + "][a" + n + "]";
-  }
-  flt += join + "concat=n=" + std::to_string(files.size()) + ":v=1:a=1[v][a]";
-  args += L" -filter_complex \"" + W(flt) + L"\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset veryfast -crf 22 -c:a aac -b:a 192k -movflags +faststart \"" + out + L"\"";
-  if (runFfmpeg(args) == 0 && fileExists(out)) return true;
-  DeleteFileW(out.c_str());
-  return false;
-}
-
 static void updateDl(const string& id, const json& change, bool save = false) {
   if (auto* d = findDl(id)) { for (auto it = change.begin(); it != change.end(); ++it) d->j[it.key()] = it.value(); }
   sendDownloads();
@@ -1405,43 +1319,6 @@ static void startVideoDownload(const string& id) {
           updateDl(id, {{"status", "DONE"}, {"file", U8(target)}, {"stage", ""}, {"speed", ""}, {"eta", ""}, {"size", humanSize((double)bestSize)}, {"percent", 100}}, true);
           RemoveDirectoryW(dir.c_str());
           FlashWindow(g_hwnd, TRUE);
-          {
-            string bid = c->j.value("batchId", "");
-            bool merge = c->j.value("mergeOnDone", false);
-            if (!bid.empty() && merge) {
-              std::vector<std::pair<int, string>> ready;
-              bool busy = false;
-              for (auto& x : g_dl) if (x.j.value("batchId", "") == bid && x.j.value("mergeOnDone", false)) {
-                string xs = x.j.value("status", "");
-                if (xs == "RUNNING" || xs == "QUEUED" || xs == "PAUSED") { busy = true; break; }
-                if (xs == "DONE" && !x.j.value("file", "").empty()) ready.push_back({x.j.value("batchOrder", 0), x.j.value("id", "")});
-              }
-              if (!busy && ready.size() >= 2) {
-                std::sort(ready.begin(), ready.end());
-                std::vector<wstring> files;
-                for (auto& [ord, xid] : ready) {
-                  if (auto* xd = findDl(xid)) { xd->j["mergeOnDone"] = false; files.push_back(W(xd->j.value("file", ""))); }
-                }
-                string mid = randomId();
-                json mj = {{"id", mid}, {"kind", "video"}, {"url", ""}, {"title", "Merged Reel (" + std::to_string(files.size()) + " parts)"},
-                           {"format", "merge"}, {"formatLabel", "Merged MP4"}, {"status", "RUNNING"}, {"percent", 50},
-                           {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", "Merging " + std::to_string(files.size()) + " videos…"}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
-                DownloadItem md; md.j = mj; g_dl.insert(g_dl.begin(), md); sendDownloads();
-                std::thread([mid, files] {
-                  wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work); makeDirs(saveFolder());
-                  wstring out = uniquePath(saveFolder(), L"Merged_" + W(mid) + L".mp4");
-                  DWORD code = mergeVideos(files, out, work + L"\\concat.txt") ? 0 : 1;
-                  RemoveDirectoryW(work.c_str());
-                  WIN32_FILE_ATTRIBUTE_DATA fad{};
-                  double sz = (code == 0 && GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) ? (double)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
-                  postUi([mid, code, out, sz] {
-                    if (code == 0 && sz > 0) updateDl(mid, {{"status", "DONE"}, {"file", U8(out)}, {"stage", ""}, {"size", humanSize(sz)}, {"percent", 100}}, true);
-                    else updateDl(mid, {{"status", "FAILED"}, {"error", "Could not merge videos"}, {"stage", ""}}, true);
-                  });
-                }).detach();
-              }
-            }
-          }
         } else if (status == "PAUSED") {
           updateDl(id, {{"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
         } else if (status == "CANCELED") {
@@ -1486,7 +1363,7 @@ static void killDl(DownloadItem* d) {
 static string enqueueVideo(const json& a) {
   json j = {{"id", randomId()}, {"kind", "video"}, {"url", a.value("url", "")}, {"title", a.value("title", a.value("url", ""))}, {"format", a.value("format", "b")},
             {"formatLabel", a.value("label", "")}, {"audioOnly", a.value("audioOnly", false)}, {"entry", a.value("entry", 1)}, {"ctx", a["ctx"]},
-            {"batchId", a.value("batchId", "")}, {"batchOrder", a.value("batchOrder", 0)}, {"mergeOnDone", a.value("mergeOnDone", false)}, {"fileName", a.value("fileName", "")},
+            {"batchId", a.value("batchId", "")}, {"batchOrder", a.value("batchOrder", 0)}, {"fileName", a.value("fileName", "")},
             {"status", "QUEUED"}, {"percent", 0}, {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", ""}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
   DownloadItem d; d.j = j;
   g_dl.insert(g_dl.begin(), d);
@@ -2364,7 +2241,6 @@ static void handleUi(const json& m) {
   else if (c == "ytPlaylist") {  // one press: every video of the playlist goes into the queue
     json a = A(0), ctx = a.value("ctx", json::object());
     string url = a.value("url", "");
-    bool merge = a.value("merge", false);
     std::vector<string> cu;
     for (auto& u : ctx.value("cookieUrls", json::array())) cu.push_back(u.get<string>());
     makeCookieFile(cu, "list-" + randomId(), [=](wstring cookies) {
@@ -2391,7 +2267,7 @@ static void handleUi(const json& m) {
           string num = std::to_string(n + 1);
           if (num.size() < width) num.insert(0, width - num.size(), '0');
           enqueueVideo({{"url", url}, {"title", num + " " + name}, {"fileName", num + " " + name}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
-                        {"audioOnly", false}, {"entry", n + 1}, {"ctx", ctx}, {"batchId", bid}, {"batchOrder", n}, {"mergeOnDone", merge && total >= 2}});
+                        {"audioOnly", false}, {"entry", n + 1}, {"ctx", ctx}, {"batchId", bid}, {"batchOrder", n}});
           n++;
         }
         sendUi("panel", "downloads");
@@ -2408,8 +2284,7 @@ static void handleUi(const json& m) {
     ret();
   }
   else if (c == "queueClear") { g_queue = json::array(); pushState(); ret(); }
-  else if (c == "queueStart") {  // download everything in the list, best quality; merge into one when asked
-    bool merge = A(0).is_boolean() && A(0).get<bool>() && g_queue.size() >= 2;
+  else if (c == "queueStart") {  // download everything in the list, best quality
     string bid = randomId();
     int n = 0;
     int part = 0, total = (int)g_queue.size();
@@ -2420,7 +2295,7 @@ static void handleUi(const json& m) {
       if (num.size() < 2) num = "0" + num;
       string fileName = total > 1 ? num + " " + q.value("title", "video") : q.value("title", "video");
       enqueueVideo({{"url", q.value("url", "")}, {"title", fileName}, {"fileName", fileName}, {"format", "bv*+ba/b"}, {"label", "Best quality"}, {"audioOnly", false},
-                    {"entry", 1}, {"ctx", ref.empty() ? json::object() : json{{"referer", ref}}}, {"batchId", bid}, {"batchOrder", n}, {"mergeOnDone", merge}});
+                    {"entry", 1}, {"ctx", ref.empty() ? json::object() : json{{"referer", ref}}}, {"batchId", bid}, {"batchOrder", n}});
       n++;
     }
     g_queue = json::array();
@@ -2430,45 +2305,16 @@ static void handleUi(const json& m) {
   else if (c == "enqueueBatch") {
     json req = A(0);
     json urls = req.value("urls", json::array());
-    bool merge = req.value("merge", true);
     string bid = randomId();
     int added = 0;
     for (size_t i = 0; i < urls.size() && added < 50; i++) {
       string u = trim(urls[i].get<string>());
       if (!isHttp(u)) continue;
       enqueueVideo({{"url", u}, {"title", "Part " + std::to_string(added + 1)}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
-                    {"audioOnly", false}, {"entry", 1}, {"ctx", json::object()}, {"batchId", bid}, {"batchOrder", added}, {"mergeOnDone", merge && urls.size() >= 2}});
+                    {"audioOnly", false}, {"entry", 1}, {"ctx", json::object()}, {"batchId", bid}, {"batchOrder", added}});
       added++;
     }
     ret(added);
-  }
-  else if (c == "mergeCompleted") {
-    std::vector<wstring> files;
-    for (size_t i = g_dl.size(); i-- > 0;) {
-      auto& x = g_dl[i];
-      if (x.j.value("kind", "video") == "video" && x.j.value("status", "") == "DONE" && !x.j.value("audioOnly", false) && !x.j.value("file", "").empty())
-        files.push_back(W(x.j.value("file", "")));
-    }
-    if (files.size() >= 2) {
-      string mid = randomId();
-      json mj = {{"id", mid}, {"kind", "video"}, {"url", ""}, {"title", "Merged (" + std::to_string(files.size()) + " videos)"},
-                 {"format", "merge"}, {"formatLabel", "Merged MP4"}, {"status", "RUNNING"}, {"percent", 50},
-                 {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", "Merging " + std::to_string(files.size()) + " videos…"}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
-      DownloadItem md; md.j = mj; g_dl.insert(g_dl.begin(), md); sendDownloads();
-      std::thread([mid, files] {
-        wstring work = g_data + L"\\work\\" + W(mid); makeDirs(work); makeDirs(saveFolder());
-        wstring out = uniquePath(saveFolder(), L"Merged_" + W(mid) + L".mp4");
-        DWORD code = mergeVideos(files, out, work + L"\\concat.txt") ? 0 : 1;
-        RemoveDirectoryW(work.c_str());
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        double sz = (code == 0 && GetFileAttributesExW(out.c_str(), GetFileExInfoStandard, &fad)) ? (double)(((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) : 0;
-        postUi([mid, code, out, sz] {
-          if (code == 0 && sz > 0) updateDl(mid, {{"status", "DONE"}, {"file", U8(out)}, {"stage", ""}, {"size", humanSize(sz)}, {"percent", 100}}, true);
-          else updateDl(mid, {{"status", "FAILED"}, {"error", "Could not merge videos"}, {"stage", ""}}, true);
-        });
-      }).detach();
-    }
-    ret();
   }
   else if (c == "downloads") { json arr = json::array(); for (auto& d : g_dl) arr.push_back(d.j); ret(arr); }
   else if (c == "dl") { dlAction(A(0).get<string>(), A(1).is_string() ? A(1).get<string>() : ""); ret(); }

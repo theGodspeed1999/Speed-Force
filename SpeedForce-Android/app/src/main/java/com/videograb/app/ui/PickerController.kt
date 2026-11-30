@@ -284,7 +284,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
     }
 
     /** One press: every video of the playlist goes into the queue. */
-    fun downloadPlaylist(merge: Boolean) {
+    fun downloadPlaylist() {
         val r = ui as? PickerUi.Ready ?: return
         job?.cancel()
         job = scope.launch {
@@ -292,7 +292,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
             try {
                 val titles = Engine.listPlaylist(context, r.candidate.url, r.candidate.ctx)
                     .ifEmpty { r.infos.map { it.title } }
-                val n = DownloadManager.enqueuePlaylist(r.candidate.url, titles, r.candidate.ctx, merge)
+                val n = DownloadManager.enqueuePlaylist(r.candidate.url, titles, r.candidate.ctx)
                 ui = PickerUi.Hidden
                 android.widget.Toast.makeText(context, "Queued all $n videos. Menu, Downloads to follow them.", android.widget.Toast.LENGTH_LONG).show()
             } catch (e: kotlinx.coroutines.CancellationException) {

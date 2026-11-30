@@ -93,7 +93,7 @@ fun SettingsScreen(activity: MainActivity) {
         Section("Plugins") {
             var reel by remember { mutableStateOf(Prefs.reelPlugin) }
             var reelBg by remember { mutableStateOf(Prefs.reelBgTabs) }
-            SwitchRow("Reel download (batch & merge)", reel) {
+            SwitchRow("Reel download (batch)", reel) {
                 reel = it; Prefs.reelPlugin = it
             }
             if (reel) {

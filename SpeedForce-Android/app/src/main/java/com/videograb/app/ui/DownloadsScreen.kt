@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,7 +54,6 @@ import com.videograb.app.util.UrlUtils
 @Composable
 private fun MultiDownloadCard(activity: MainActivity) {
     var on by remember { mutableStateOf(Prefs.multiMode) }
-    var merge by remember { mutableStateOf(true) }
     val queue = DownloadQueue.items
     val ctx = LocalContext.current
     Card(Modifier.fillMaxWidth().padding(top = 8.dp)) {
@@ -77,14 +78,10 @@ private fun MultiDownloadCard(activity: MainActivity) {
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    androidx.compose.material3.Checkbox(merge, { merge = it })
-                    Text("Merge into one video when all finish", fontSize = 13.sp)
-                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
-                            val n = DownloadManager.enqueueQueued(queue.toList(), merge)
+                            val n = DownloadManager.enqueueQueued(queue.toList())
                             DownloadQueue.clear()
                             Toast.makeText(ctx, "Queued $n videos at best quality", Toast.LENGTH_SHORT).show()
                         },
@@ -114,7 +111,11 @@ fun DownloadsScreen(activity: MainActivity) {
         link = ""
     }
 
-    Column(Modifier.fillMaxSize().padding(12.dp)) {
+    // typed text is kept here: a card that scrolls off the screen would forget it
+    var batchLinks by remember { mutableStateOf("") }
+
+    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp), contentPadding = PaddingValues(vertical = 12.dp)) {
+        item(key = "link") {
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp)) {
                 Text("Download from link", fontWeight = FontWeight.Bold)
@@ -131,58 +132,50 @@ fun DownloadsScreen(activity: MainActivity) {
                 }
             }
         }
-        MultiDownloadCard(activity)
-        if (Prefs.reelPlugin) {
-            var batchLinks by remember { mutableStateOf("") }
-            var mergeOnDone by remember { mutableStateOf(true) }
+        }
+        item(key = "multi") { MultiDownloadCard(activity) }
+        if (Prefs.reelPlugin) item(key = "reel") {
             Card(Modifier.fillMaxWidth().padding(top = 8.dp)) {
                 Column(Modifier.padding(12.dp)) {
-                    Text("Reel download (batch & merge)", fontWeight = FontWeight.Bold, color = Color(0xFF2E7D32))
+                    Text("Reel download (batch)", fontWeight = FontWeight.Bold, color = Color(0xFF2E7D32))
                     OutlinedTextField(
                         value = batchLinks, onValueChange = { batchLinks = it },
                         minLines = 2, maxLines = 4,
                         placeholder = { Text("Paste video links (one per line, up to 50)") },
                         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.Checkbox(mergeOnDone, { mergeOnDone = it })
-                        Text("Merge into one video when all finish", fontSize = 13.sp)
-                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton({ batchLinks = clipboard.getText()?.text ?: "" }) { Text("Paste") }
                         Button(
                             onClick = {
                                 val urls = batchLinks.lineSequence().mapNotNull { UrlUtils.extractUrl(it) ?: UrlUtils.toUrlOrSearch(it).takeIf { u -> !u.contains("duckduckgo.com/?q=") } }.toList()
-                                val added = DownloadManager.enqueueBatch(urls, mergeOnDone)
+                                val added = DownloadManager.enqueueBatch(urls)
                                 if (added.isEmpty()) Toast.makeText(ctx, "No valid video links found", Toast.LENGTH_SHORT).show()
                                 else { Toast.makeText(ctx, "Queued ${added.size} videos at best quality", Toast.LENGTH_SHORT).show(); batchLinks = "" }
                             },
                             enabled = batchLinks.isNotBlank(),
                             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32), contentColor = Color.White),
-                        ) { Text(if (mergeOnDone) "Download & merge" else "Download") }
+                        ) { Text("Download") }
                     }
                 }
             }
         }
 
+        item(key = "heading") {
         Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Downloads", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (Prefs.reelPlugin && items.count { it.status == Status.DONE && !it.direct && !it.audioOnly } >= 2) {
-                TextButton({ DownloadManager.mergeCompleted() }) { Text("Merge completed", color = Color(0xFF2E7D32)) }
-            }
             if (items.any { !it.isActive && it.status != Status.PAUSED }) {
                 TextButton({ DownloadManager.clearFinished() }) { Text("Clear finished") }
             }
         }
-        if (items.isEmpty()) {
+        }
+        if (items.isEmpty()) item(key = "empty") {
             Text(
                 "Nothing yet. Open a page in the Browser, tap the red Download button on a video, and pick a quality.",
                 color = Color.Gray, modifier = Modifier.padding(top = 12.dp),
             )
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(items, key = { it.id }) { DownloadRow(it) }
-        }
+        items(items, key = { "d" + it.id }) { Box(Modifier.padding(top = 8.dp)) { DownloadRow(it) } }
     }
 }
 

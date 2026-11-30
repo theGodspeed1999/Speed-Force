@@ -265,41 +265,34 @@ const opt = (label, hint, checked, onchange) => h('label', { class: 'opt' },
 
 // ---- downloads
 function downloadsView() {
-  const doneVids = downloads.filter(d => d.kind === 'video' && d.status === 'DONE' && !d.audioOnly).length;
   const queue = (st && st.queue) || [];
   const multi = !!(st && st.multi);
   const out = [h('div', { class: 'toolbar' },
     h('button', { class: 'btn', onclick: () => cmd('openFolder') }, 'Videos folder'),
     h('button', { class: 'btn', onclick: () => cmd('openFilesFolder') }, 'Files folder'),
-    ...(settings && settings.reelPlugin && doneVids >= 2 ? [h('button', { class: 'btn', style: 'border-color:#2e7d32;color:#66bb6a', onclick: () => cmd('mergeCompleted') }, 'Merge completed')] : []),
     h('button', { class: 'btn', onclick: () => { cmd('dl', 'clearFinished', 'f0'); cmd('dl', 'clearFinished', 'x'); } }, 'Clear finished'))];
   out.push(opt('Multiple download mode', 'The button on a video adds it to a list. Tabs you open stay in the background and keep their timers running.', multi,
     async v => { settings = await cmd('setSetting', { multiMode: v }); renderPanel(); return settings; }));
   if (queue.length) {
-    const mergeAll = h('input', { type: 'checkbox', checked: queue.length >= 2 });
     out.push(h('div', { class: 'item' },
       h('div', { class: 't' }, `Download list (${queue.length})`),
       ...queue.map((q, i) => h('div', { class: 'qrow' }, h('span', {}, `${i + 1}. ${q.title || q.url}${q.url ? '' : ' (finding…)'}`),
         h('button', { class: 'btn', title: 'Remove from list', onclick: () => cmd('queueRemove', q.id) }, '✕'))),
-      queue.length >= 2 ? h('label', { class: 'opt' }, mergeAll, 'Merge into one video when all finish') : null,
       h('div', { class: 'acts' },
-        h('button', { class: 'btn primary', disabled: queue.some(q => !q.url), onclick: () => cmd('queueStart', queue.length >= 2 && mergeAll.checked) }, `Download all (${queue.length})`),
+        h('button', { class: 'btn primary', disabled: queue.some(q => !q.url), onclick: () => cmd('queueStart') }, `Download all (${queue.length})`),
         h('button', { class: 'btn', onclick: () => cmd('queueClear') }, 'Clear list'))));
   }
   if (settings && settings.reelPlugin) {
     const ta = h('textarea', { placeholder: 'Paste video links (one per line, up to 50)', style: 'width:100%;min-height:64px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px;margin:6px 0;font:inherit' });
-    const chk = h('input', { type: 'checkbox', checked: true });
     const btn = h('button', { class: 'btn', style: 'background:#2e7d32;color:#fff;border-color:#2e7d32', onclick: async () => {
       const urls = ta.value.split(/\r?\n/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s));
       if (!urls.length) return;
-      await cmd('enqueueBatch', { urls, merge: chk.checked });
+      await cmd('enqueueBatch', { urls });
       ta.value = '';
-    } }, 'Download & merge');
-    chk.onchange = () => { btn.textContent = chk.checked ? 'Download & merge' : 'Download'; };
+    } }, 'Download');
     out.push(h('div', { class: 'item' },
-      h('div', { class: 't', style: 'color:#66bb6a' }, 'Reel download (batch & merge)'),
+      h('div', { class: 't', style: 'color:#66bb6a' }, 'Reel download (batch)'),
       ta,
-      h('label', { class: 'opt' }, chk, 'Merge into one video when all finish'),
       h('div', { class: 'acts' }, btn)));
   }
   if (!downloads.length) out.push(h('p', { class: 'hint' }, 'Nothing downloaded yet. Videos: press the Download button on a page. Files: just click a link to the file.'));
@@ -337,9 +330,7 @@ function pickerView() {
   const dur = p.duration ? ` · ${Math.floor(p.duration / 60)}:${String(Math.round(p.duration % 60)).padStart(2, '0')}` : '';
   const out = [h('div', { class: 'big' }, p.title), h('div', { class: 's hint' }, 'From: ' + p.from + dur + ' · saved as MP4')];
   if (p.entries && p.entries.length > 1) {
-    const joinAll = h('input', { type: 'checkbox' });
-    out.push(h('button', { class: 'btn primary', onclick: e => pickerPlaylist(joinAll.checked, e.target) }, '⬇ Download whole playlist'),
-      h('label', { class: 'opt' }, joinAll, 'Merge into one video when all finish'),
+    out.push(h('button', { class: 'btn primary', onclick: e => pickerPlaylist(e.target) }, '⬇ Download whole playlist'),
       h('p', { class: 'hint' }, 'Or pick a single video:'));
     out.push(h('select', { onchange: e => pickerEntry(Number(e.target.value)) },
       ...p.entries.map((t, i) => h('option', { value: i, selected: i === p.entry }, `${i + 1}. ${t}`))));
@@ -428,7 +419,7 @@ async function settingsView() {
     h('div', { class: 'set' }, h('label', {}, 'Privacy'),
       h('button', { class: 'btn', onclick: async e => { e.target.textContent = await cmd('clearSiteData'); } }, 'Clear cookies and site data')),
     h('div', { class: 'set' }, h('label', {}, 'Plugins'),
-      opt('Reel download (batch & merge)', 'Download multiple videos at highest quality and merge them into one file', S.reelPlugin, async v => { await set({ reelPlugin: v }); renderPanel(); }),
+      opt('Reel download (batch)', 'Download multiple videos at highest quality', S.reelPlugin, async v => { await set({ reelPlugin: v }); renderPanel(); }),
       ...(S.reelPlugin ? [opt('Open new tabs in background', 'Keep current tab in front when a tapped link opens a new tab', S.reelBgTabs, v => cmd('setSetting', { reelBgTabs: v }))] : [])),
     h('div', { class: 'set' }, h('label', {}, 'About'), h('div', { class: 's' }, `Speed Force ${S.version} (${S.built})`),
       (() => { const msg = h('div', { class: 's' }); const btn = h('button', { class: 'btn', onclick: async () => { btn.disabled = true; msg.textContent = 'Checking GitHub…'; msg.textContent = await cmd('checkAppUpdate'); btn.disabled = false; } }, 'Check for updates'); return h('div', {}, h('div', { class: 'flex' }, btn), msg); })()),
@@ -521,11 +512,11 @@ function pickerChoose(i) {
   cmd('ytEnqueue', { url: ready.c.url, title: info.title, format: o.format, label: o.label, audioOnly: !!o.audioOnly, entry: ready.entry + 1, ctx: ready.c.ctx });
   pickerClose();
 }
-async function pickerPlaylist(merge, button) {
+async function pickerPlaylist(button) {
   if (!ready) return;
   button.disabled = true;
   button.textContent = 'Reading the whole playlist…';
-  const r = await cmd('ytPlaylist', { url: ready.c.url, ctx: ready.c.ctx, merge });
+  const r = await cmd('ytPlaylist', { url: ready.c.url, ctx: ready.c.ctx });
   if (r && r.ok) pickerClose();
   else setPicker({ state: 'failed', message: (r && r.error) || 'The playlist could not be read', others: [] });
 }

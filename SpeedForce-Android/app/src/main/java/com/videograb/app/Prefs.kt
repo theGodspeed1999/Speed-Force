@@ -68,7 +68,7 @@ object Prefs {
     var rejectCookies by pref("rejectCookies", true)
     /** Delete a site's cookies when it is closed (trusted sites keep theirs). */
     var cookieGuard by pref("cookieGuard", false)
-    /** Separate "Reel download" plugin: batch highest-quality downloads + FFmpeg merge + background tabs. */
+    /** Separate "Reel download" plugin: batch highest-quality downloads + background tabs. */
     var reelPlugin by pref("reelPlugin", false)
     var reelBgTabs by pref("reelBgTabs", false)
     /** Multiple download mode: video buttons collect into a list; popups open in the background and stay "watched". */
