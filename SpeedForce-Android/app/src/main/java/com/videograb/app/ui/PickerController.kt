@@ -160,6 +160,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
         heightHint = req.heightHint
         directUrl = req.directUrl
         title = req.title
+        pageUrl = req.pageUrl
         tryInOrder(all, all, req)
     }
 
@@ -167,6 +168,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
     private var heightHint = 0
     private var directUrl: String? = null
     private var title = ""
+    private var pageUrl = ""
 
     /** Qualities straight from a captured stream, in about a second. Null when none of them answers. */
     private suspend fun fastLook(order: List<Candidate>, all: List<Candidate>): PickerUi.Ready? = withContext(Dispatchers.IO) {
@@ -242,12 +244,14 @@ class PickerController(private val context: Context, private val scope: Coroutin
                         if (first < 0) {
                             lastError = "No video formats found"; continue
                         }
-                        // Keep a fast result on screen unless yt-dlp knows more qualities
+                        // Keep a fast result on screen unless yt-dlp knows more qualities, OR the page's dedicated
+                        // extractor succeeded (which won't expire with 410 Gone like a captured CDN m3u8 link).
                         val shown = ui as? PickerUi.Ready
                         val known = withContext(Dispatchers.IO) { fillSizes(infos, first, v) }
                         val more = FormatOptionsBuilder.build(known[first], Prefs.maxResolution).size
+                        val pageExtractorWon = !v.isStream && !known[first].extractor.equals("generic", ignoreCase = true)
                         // a playlist always shows, even when one video's quick result is on screen already
-                        if (shown == null || more > maxOf(shown.options.size, 3) || known.size > maxOf(shown.infos.size, 1)) showInfo(v, known, first, all)
+                        if (shown == null || pageExtractorWon || (!v.isStream && more >= shown.options.size) || more > maxOf(shown.options.size, 3) || known.size > maxOf(shown.infos.size, 1)) showInfo(v, known, first, all)
                         return@launch
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
@@ -292,7 +296,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
             try {
                 val titles = Engine.listPlaylist(context, r.candidate.url, r.candidate.ctx)
                     .ifEmpty { r.infos.map { it.title } }
-                val n = DownloadManager.enqueuePlaylist(r.candidate.url, titles, r.candidate.ctx)
+                val n = DownloadManager.enqueuePlaylist(r.candidate.url, titles, r.candidate.ctx, pageUrl = pageUrl)
                 ui = PickerUi.Hidden
                 android.widget.Toast.makeText(context, "Queued all $n videos. Menu, Downloads to follow them.", android.widget.Toast.LENGTH_LONG).show()
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -307,7 +311,8 @@ class PickerController(private val context: Context, private val scope: Coroutin
     fun choose(option: DownloadOption) {
         val r = ui as? PickerUi.Ready ?: return
         val info = r.infos[r.entry]
-        DownloadManager.enqueue(r.candidate.url, info.title, option, r.candidate.ctx, r.entry + 1)
+        val sourcePage = pageUrl.takeIf { UrlUtils.isHttp(it) } ?: info.webpageUrl.takeIf { UrlUtils.isHttp(it) } ?: ""
+        DownloadManager.enqueue(r.candidate.url, info.title, option, r.candidate.ctx, r.entry + 1, pageUrl = sourcePage)
         job?.cancel()
         ui = PickerUi.Hidden
     }
@@ -315,7 +320,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
     /** Download a stream as-is ("best") without asking yt-dlp for formats first. */
     fun downloadDirect(c: Candidate) {
         val title = c.url.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "video" }
-        DownloadManager.enqueue(c.url, title, DownloadOption("Best", "", "bv*+ba/b"), c.ctx)
+        DownloadManager.enqueue(c.url, title, DownloadOption("Best", "", "bv*+ba/b"), c.ctx, pageUrl = pageUrl)
         job?.cancel()
         ui = PickerUi.Hidden
     }

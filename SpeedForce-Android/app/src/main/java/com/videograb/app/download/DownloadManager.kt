@@ -80,11 +80,11 @@ object DownloadManager {
     private val workRoot get() = File(app.getExternalFilesDir(null) ?: app.filesDir, "work")
     private fun workDir(id: String) = File(workRoot, id)
 
-    fun enqueue(url: String, title: String, option: DownloadOption, ctx: RequestContext, entryIndex: Int = 1): DownloadItem {
+    fun enqueue(url: String, title: String, option: DownloadOption, ctx: RequestContext, entryIndex: Int = 1, pageUrl: String = ""): DownloadItem {
         val item = DownloadItem(
             id = UUID.randomUUID().toString().take(12), url = url, title = title.ifBlank { url },
             format = option.format, formatLabel = option.label, audioOnly = option.audioOnly,
-            entryIndex = entryIndex, ctx = ctx,
+            entryIndex = entryIndex, ctx = ctx, pageUrl = pageUrl,
         )
         edit { listOf(item) + it }
         pump()
@@ -107,6 +107,7 @@ object DownloadManager {
                 ctx = RequestContext.capture(app, listOf(u), null),
                 batchId = batchId,
                 batchOrder = idx,
+                pageUrl = u,
             )
         }
         edit { created.reversed() + it }
@@ -115,7 +116,7 @@ object DownloadManager {
     }
 
     /** A whole playlist: every video is queued at once, numbered in playlist order. */
-    fun enqueuePlaylist(url: String, titles: List<String>, ctx: RequestContext): Int {
+    fun enqueuePlaylist(url: String, titles: List<String>, ctx: RequestContext, pageUrl: String = ""): Int {
         if (titles.isEmpty()) return 0
         val batchId = UUID.randomUUID().toString().take(8)
         val width = maxOf(2, titles.size.toString().length)
@@ -124,7 +125,7 @@ object DownloadManager {
                 id = UUID.randomUUID().toString().take(12), url = url,
                 title = (idx + 1).toString().padStart(width, '0') + " " + name.take(70),
                 format = "bv*+ba/b", formatLabel = "Best quality", audioOnly = false, entryIndex = idx + 1,
-                ctx = ctx, batchId = batchId, batchOrder = idx,
+                ctx = ctx, batchId = batchId, batchOrder = idx, pageUrl = pageUrl.ifBlank { url },
             )
         }
         edit { created.reversed() + it }
@@ -149,6 +150,7 @@ object DownloadManager {
                 ctx = v.ctx!!,
                 batchId = batchId,
                 batchOrder = idx,
+                pageUrl = v.pageUrl.ifBlank { v.ctx.referer.orEmpty() },
             )
         }
         edit { created.reversed() + it }
@@ -157,11 +159,12 @@ object DownloadManager {
     }
 
     /** Any file that is not a video: downloaded as it is and saved to the phone's Downloads folder. */
-    fun enqueueDirect(url: String, ctx: RequestContext): DownloadItem {
+    fun enqueueDirect(url: String, ctx: RequestContext, pageUrl: String = ""): DownloadItem {
         val guess = android.net.Uri.parse(url).lastPathSegment?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
         val item = DownloadItem(
             id = UUID.randomUUID().toString().take(12), url = url, title = guess?.takeIf { it.isNotBlank() } ?: url,
             format = "", formatLabel = "File", audioOnly = false, ctx = ctx, direct = true,
+            pageUrl = pageUrl.ifBlank { ctx.referer.orEmpty() },
         )
         edit { listOf(item) + it }
         pump()
@@ -252,6 +255,7 @@ object DownloadManager {
             req.addOption("--retries", "10")
             req.addOption("--fragment-retries", "10")
             req.addOption("--socket-timeout", "30")
+            if (item.allowUnsafeExt) req.addOption("--compat-options", "allow-unsafe-ext")
             if (item.audioOnly) {
                 req.addOption("-x")
                 req.addOption("--audio-format", "m4a")
@@ -287,17 +291,24 @@ object DownloadManager {
                 }
             }
 
-            val found = dir.listFiles()
+            var mediaFile = dir.listFiles()
                 ?.filter { it.isFile && it.name != "cookies.txt" && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && !it.name.contains(".temp") && !it.name.endsWith(".json") }
                 ?.maxByOrNull { it.length() }
                 ?: throw IllegalStateException("Download finished but no file was produced")
-            if (!UrlUtils.isMediaExtension(found.extension)) {
-                // Safety: a site could try to push an app (APK) or program instead of a video
-                dir.deleteRecursively()
-                throw IllegalStateException("Blocked for safety: '${found.name}' is not a video or audio file")
+            if (!UrlUtils.isMediaExtension(mediaFile.extension)) {
+                val head = ByteArray(512)
+                val n = mediaFile.inputStream().use { it.read(head) }.coerceAtLeast(0)
+                val sniffed = UrlUtils.sniffMediaExtension(head.copyOf(n))
+                if (sniffed == null) {
+                    // Safety: a site could try to push an app (APK) or program instead of a video
+                    dir.deleteRecursively()
+                    throw IllegalStateException("Blocked for safety: '${mediaFile.name}' is not a video or audio file")
+                }
+                val renamed = File(mediaFile.parentFile, "${mediaFile.nameWithoutExtension}.$sniffed")
+                if (mediaFile.renameTo(renamed)) mediaFile = renamed
             }
             // Every video ends up as .mp4, whatever the site served
-            val out = Mp4Fixer.ensure(app, found, item.audioOnly) { s -> update(id) { it.copy(stage = s) } }
+            val out = Mp4Fixer.ensure(app, mediaFile, item.audioOnly) { s -> update(id) { it.copy(stage = s) } }
             update(id) { it.copy(stage = "Saving to gallery…", percent = 100f) }
             val uri = MediaSaver.save(app, out, Prefs.folderName)
             val size = ProgressParser.humanSize(out.length())
@@ -310,16 +321,41 @@ object DownloadManager {
             notifyFinished(id, true)
         } catch (e: Throwable) {
             val cur = get(id)
+            val err = e.message ?: ""
+            val canPageFallback = cur != null && !cur.pageFallbackTried &&
+                UrlUtils.isHttp(cur.pageUrl) && cur.pageUrl != cur.url &&
+                (err.contains("410") || err.contains("403") || err.contains("404") || err.contains("401") ||
+                    err.contains("Gone", ignoreCase = true) || err.contains("HTTP Error 4") ||
+                    err.contains("Unable to download webpage") || err.contains("unusual", ignoreCase = true))
             when (cur?.status) {
                 Status.PAUSED -> update(id, save = true) { it.copy(speed = "", eta = "", stage = "") }
                 Status.CANCELED -> { dir.deleteRecursively(); persist() }
                 null -> dir.deleteRecursively()
-                else -> if (!cur.singleConnection && (e.message ?: "").contains("aria2c")) {
+                else -> if (canPageFallback) {
+                    // Captured stream token expired (410/403) or had an unusual URL (e.g. .php): re-extract from the webpage
+                    Log.w(TAG, "stream failed, falling back to pageUrl: ${cur.pageUrl}")
+                    dir.deleteRecursively()
+                    update(id, save = true) {
+                        it.copy(
+                            status = Status.QUEUED, url = cur.pageUrl, pageFallbackTried = true,
+                            singleConnection = false, percent = 0f, speed = "", eta = "",
+                            ctx = it.ctx.copy(referer = null, origin = null),
+                            stage = "Refreshing link from page…",
+                        )
+                    }
+                } else if (!cur.allowUnsafeExt && err.contains("unusual", ignoreCase = true)) {
+                    // Retry with allow-unsafe-ext; post-download magic-byte sniff still blocks HTML/APKs/EXEs.
+                    Log.w(TAG, "unusual extension reported, retrying with allow-unsafe-ext")
+                    dir.deleteRecursively()
+                    update(id, save = true) {
+                        it.copy(status = Status.QUEUED, allowUnsafeExt = true, percent = 0f, stage = "Retrying stream…")
+                    }
+                } else if (!cur.singleConnection && err.contains("aria2c")) {
                     // Some servers refuse several connections at once: start again the plain way
                     Log.w(TAG, "aria2c failed, retrying with one connection")
                     dir.deleteRecursively()
                     update(id, save = true) { it.copy(status = Status.QUEUED, singleConnection = true, percent = 0f, stage = "Retrying…") }
-                } else if ((e.message ?: "").contains("403") && (cur.ctx.referer != null || cur.ctx.origin != null)) {
+                } else if (err.contains("403") && (cur.ctx.referer != null || cur.ctx.origin != null)) {
                     // Server refused because we said which page we came from (Twitter/X does this): retry without.
                     // The job finishing triggers pump(), which starts it again.
                     Log.w(TAG, "403 with referer, retrying without")
@@ -367,7 +403,9 @@ object DownloadManager {
     fun retry(id: String) {
         // Clean restart: forget partial files
         if (!jobs.containsKey(id)) workDir(id).deleteRecursively()
-        update(id, save = true) { it.copy(status = Status.QUEUED, error = "", percent = 0f) }
+        update(id, save = true) {
+            it.copy(status = Status.QUEUED, error = "", percent = 0f, pageFallbackTried = false, allowUnsafeExt = false)
+        }
         pump()
     }
 

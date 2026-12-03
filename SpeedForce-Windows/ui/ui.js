@@ -299,14 +299,26 @@ function downloadsView() {
   for (const d of downloads) {
     const acts = [];
     const act = (label, fn, primary) => acts.push(h('button', { class: 'btn' + (primary ? ' primary' : ''), onclick: fn }, label));
+    const srcUrl = (d.pageUrl && U.isHttp(d.pageUrl) && d.pageUrl) || (d.ctx && U.isHttp(d.ctx.referer) && d.ctx.referer) || (U.isHttp(d.url) ? d.url : '');
     if (d.status === 'RUNNING' || d.status === 'QUEUED') { act('Pause', () => cmd('dl', 'pause', d.id)); act('Cancel', () => cmd('dl', 'cancel', d.id)); }
-    else if (d.status === 'PAUSED') { act('Resume', () => cmd('dl', 'resume', d.id), true); act('Cancel', () => cmd('dl', 'cancel', d.id)); }
+    else if (d.status === 'PAUSED') { act('Resume', () => cmd('dl', 'resume', d.id), true); if (srcUrl) act('Open page', () => cmd('openSourceTab', srcUrl)); act('Cancel', () => cmd('dl', 'cancel', d.id)); }
     else if (d.status === 'DONE') { act('Open', () => cmd('openFile', d.id), true); act('Show in folder', () => cmd('showFile', d.id)); act('Remove from list', () => cmd('dl', 'remove', d.id)); }
-    else { if (!/^f/.test(d.id)) act('Retry', () => cmd('dl', 'retry', d.id), true); act('Remove', () => cmd('dl', 'remove', d.id)); }
+    else {
+      if (!/^f/.test(d.id)) act('Retry', () => cmd('dl', 'retry', d.id), true);
+      if (srcUrl) {
+        if (!/^f/.test(d.id)) act('Re-link', () => openPicker({ pageUrl: srcUrl, title: d.title || '' }));
+        act('Open page', () => cmd('openSourceTab', srcUrl));
+      }
+      act('Remove', () => cmd('dl', 'remove', d.id));
+    }
     const status = { QUEUED: 'Waiting', RUNNING: d.stage || 'Downloading', PAUSED: 'Paused', DONE: d.formatLabel === 'File' ? 'Saved to Files' : 'Saved', FAILED: 'Failed', CANCELED: 'Cancelled' }[d.status] || d.status;
+    const urlRow = srcUrl ? h('div', { class: 's', style: 'display:flex;align-items:center;gap:6px;margin-top:3px' },
+      h('a', { href: srcUrl, title: srcUrl, style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--accent,#ff7043);text-decoration:underline;cursor:pointer', onclick: e => { e.preventDefault(); cmd('openSourceTab', srcUrl); } }, srcUrl),
+      h('button', { class: 'btn', style: 'padding:2px 7px;font-size:11px', onclick: () => { navigator.clipboard?.writeText(srcUrl); showNotice('Link copied'); } }, 'Copy')) : null;
     out.push(h('div', { class: 'item' + (d.status === 'DONE' ? ' done' : '') },
       h('div', { class: 't' }, d.title),
       h('div', { class: 's' }, [d.formatLabel, status, d.size, d.speed, d.eta && 'ETA ' + d.eta].filter(Boolean).join(' · ')),
+      urlRow,
       d.error ? h('div', { class: 'err' }, d.error) : null,
       d.status === 'RUNNING' || d.status === 'PAUSED' ? h('div', { class: 'bar' }, h('i', { width: Math.max(0, Math.min(100, d.percent || 0)) + '%' })) : null,
       h('div', { class: 'acts' }, ...acts)));
@@ -430,6 +442,7 @@ async function settingsView() {
 let pickList = [];
 let pickToken = 0;
 let ready = null;
+let pickPageUrl = '';
 const UA = navigator.userAgent;
 
 function setPicker(p) {
@@ -466,6 +479,7 @@ function candidates(req) {
 function othersOf(c) { return pickList.filter(x => x.stream && (!c || x.url !== c.url)).map(x => ({ url: x.url, label: x.label })); }
 
 function openPicker(req) {
+  pickPageUrl = (req && req.pageUrl) || '';
   pickList = candidates(req);
   if (!pickList.length) return setPicker({ state: 'failed', message: 'Nothing to download on this page.', others: [] });
   tryInOrder(pickList);
@@ -509,14 +523,15 @@ function pickerTry(url) { const c = pickList.find(x => x.url === url); if (c) tr
 function pickerChoose(i) {
   if (!ready || !ready.options[i]) return;
   const info = ready.infos[ready.entry], o = ready.options[i];
-  cmd('ytEnqueue', { url: ready.c.url, title: info.title, format: o.format, label: o.label, audioOnly: !!o.audioOnly, entry: ready.entry + 1, ctx: ready.c.ctx });
+  const srcPage = (U.isHttp(pickPageUrl) && pickPageUrl) || (U.isHttp(info.webpage_url) && info.webpage_url) || '';
+  cmd('ytEnqueue', { url: ready.c.url, pageUrl: srcPage, title: info.title, format: o.format, label: o.label, audioOnly: !!o.audioOnly, entry: ready.entry + 1, ctx: ready.c.ctx });
   pickerClose();
 }
 async function pickerPlaylist(button) {
   if (!ready) return;
   button.disabled = true;
   button.textContent = 'Reading the whole playlist…';
-  const r = await cmd('ytPlaylist', { url: ready.c.url, ctx: ready.c.ctx });
+  const r = await cmd('ytPlaylist', { url: ready.c.url, pageUrl: pickPageUrl, ctx: ready.c.ctx });
   if (r && r.ok) pickerClose();
   else setPicker({ state: 'failed', message: (r && r.error) || 'The playlist could not be read', others: [] });
 }
@@ -524,7 +539,7 @@ function pickerDirect(url) {
   const c = pickList.find(x => x.url === url);
   if (!c) return;
   const title = U.fileName(c.url).replace(/\.[^.]+$/, '') || 'video';
-  cmd('ytEnqueue', { url: c.url, title, format: 'bv*+ba/b', label: 'Best', audioOnly: false, entry: 1, ctx: c.ctx });
+  cmd('ytEnqueue', { url: c.url, pageUrl: pickPageUrl, title, format: 'bv*+ba/b', label: 'Best', audioOnly: false, entry: 1, ctx: c.ctx });
   pickerClose();
 }
 

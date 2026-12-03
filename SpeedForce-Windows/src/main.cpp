@@ -886,7 +886,7 @@ static void queueAdd(Tab* t, const string& src, const string& frame, const strin
   string url = direct ? src : candidates.empty() ? page : "";
   string referer = direct ? (isHttp(frame) ? frame : page) : "";
   string id = randomId(), name = title.empty() ? t->title : title;
-  g_queue.push_back({{"id", id}, {"key", key}, {"url", url}, {"referer", referer}, {"title", name}});
+  g_queue.push_back({{"id", id}, {"key", key}, {"url", url}, {"referer", referer}, {"pageUrl", page}, {"title", name}});
   notice("Added to the download list (" + std::to_string(g_queue.size()) + "). Open Downloads to get them all.");
   pushState();
   if (candidates.empty()) return;
@@ -1241,6 +1241,7 @@ static void startVideoDownload(const string& id) {
     }
     std::vector<string> args = {"-f", item.value("format", "b"), "-o", U8(dir) + "\\" + out + ".%(ext)s", "--playlist-items", std::to_string(item.value("entry", 1)),
                                 "--no-mtime", "--newline", "--concurrent-fragments", "4", "--retries", "10", "--fragment-retries", "10"};
+    if (item.value("allowUnsafeExt", false)) { args.push_back("--compat-options"); args.push_back("allow-unsafe-ext"); }
     if (item.value("audioOnly", false)) { args.push_back("-x"); args.push_back("--audio-format"); args.push_back("m4a"); }
     else {
       args.push_back("--merge-output-format"); args.push_back("mp4");
@@ -1303,8 +1304,18 @@ static void startVideoDownload(const string& id) {
           if (best.empty()) { updateDl(id, {{"status", "FAILED"}, {"error", "Download finished but no file was produced"}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true); pumpDownloads(); return; }
           size_t dot = best.find_last_of(L'.');
           if (!isMediaExt(dot == wstring::npos ? "" : U8(best.substr(dot)))) {
-            updateDl(id, {{"status", "FAILED"}, {"error", "Blocked for safety: not a video or audio file"}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
-            pumpDownloads(); return;
+            string sniffed = sniffMediaExt(best);
+            if (sniffed.empty()) {
+              clearFolder(dir);
+              updateDl(id, {{"status", "FAILED"}, {"error", "Blocked for safety: not a video or audio file"}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
+              pumpDownloads(); return;
+            }
+            wstring stem = dot == wstring::npos ? best : best.substr(0, dot);
+            wstring renamed = stem + L"." + W(sniffed);
+            if (MoveFileExW(best.c_str(), renamed.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+              best = renamed;
+              dot = best.find_last_of(L'.');
+            }
           }
           // some videos cannot just be repacked into MP4 (the download tool then keeps them as they were): convert those
           if (!c->j.value("audioOnly", false) && !c->j.value("recode", false) && (dot == wstring::npos || lower(U8(best.substr(dot))) != ".mp4")) {
@@ -1323,15 +1334,33 @@ static void startVideoDownload(const string& id) {
           updateDl(id, {{"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
         } else if (status == "CANCELED") {
           persistDownloads();
-        } else if (!c->j.value("recode", false) && (rr.err.find("Conversion failed") != string::npos || rr.err.find("VideoRemuxer") != string::npos)) {
-          clearFolder(dir);
-          updateDl(id, {{"status", "QUEUED"}, {"recode", true}, {"stage", "Converting to MP4…"}}, true);
-        } else if (rr.err.find("403") != string::npos && (!jstr(c->j["ctx"], "referer").empty() || !jstr(c->j["ctx"], "origin").empty())) {
-          // some servers refuse requests that say which page you came from: try again without
-          json ctx = c->j["ctx"]; ctx["referer"] = ""; ctx["origin"] = "";
-          updateDl(id, {{"status", "QUEUED"}, {"ctx", ctx}, {"stage", "Retrying…"}}, true);
         } else {
-          updateDl(id, {{"status", "FAILED"}, {"error", shortError(rr.err.empty() ? rr.out.substr(rr.out.size() > 2000 ? rr.out.size() - 2000 : 0) : rr.err)}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
+          string errAll = rr.err + "\n" + rr.out;
+          string errLow = lower(errAll);
+          string curUrl = c->j.value("url", "");
+          string pgUrl = c->j.value("pageUrl", "");
+          bool canPageFallback = !c->j.value("pageFallbackTried", false) && isHttp(pgUrl) && pgUrl != curUrl &&
+            (errAll.find("410") != string::npos || errAll.find("403") != string::npos || errAll.find("404") != string::npos ||
+             errAll.find("401") != string::npos || errLow.find("gone") != string::npos ||
+             errAll.find("HTTP Error 4") != string::npos || errAll.find("Unable to download webpage") != string::npos ||
+             errLow.find("unusual") != string::npos);
+          if (canPageFallback) {
+            clearFolder(dir);
+            json ctx = c->j.value("ctx", json::object()); ctx["referer"] = ""; ctx["origin"] = "";
+            updateDl(id, {{"status", "QUEUED"}, {"url", pgUrl}, {"pageFallbackTried", true}, {"ctx", ctx}, {"percent", 0}, {"stage", "Refreshing link from page…"}}, true);
+          } else if (!c->j.value("allowUnsafeExt", false) && errLow.find("unusual") != string::npos) {
+            clearFolder(dir);
+            updateDl(id, {{"status", "QUEUED"}, {"allowUnsafeExt", true}, {"percent", 0}, {"stage", "Retrying stream…"}}, true);
+          } else if (!c->j.value("recode", false) && (rr.err.find("Conversion failed") != string::npos || rr.err.find("VideoRemuxer") != string::npos)) {
+            clearFolder(dir);
+            updateDl(id, {{"status", "QUEUED"}, {"recode", true}, {"stage", "Converting to MP4…"}}, true);
+          } else if (rr.err.find("403") != string::npos && (!jstr(c->j["ctx"], "referer").empty() || !jstr(c->j["ctx"], "origin").empty())) {
+            // some servers refuse requests that say which page you came from: try again without
+            json ctx = c->j["ctx"]; ctx["referer"] = ""; ctx["origin"] = "";
+            updateDl(id, {{"status", "QUEUED"}, {"ctx", ctx}, {"stage", "Retrying…"}}, true);
+          } else {
+            updateDl(id, {{"status", "FAILED"}, {"error", shortError(rr.err.empty() ? rr.out.substr(rr.out.size() > 2000 ? rr.out.size() - 2000 : 0) : rr.err)}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
+          }
         }
         pumpDownloads();
       },
@@ -1361,7 +1390,7 @@ static void killDl(DownloadItem* d) {
 }
 
 static string enqueueVideo(const json& a) {
-  json j = {{"id", randomId()}, {"kind", "video"}, {"url", a.value("url", "")}, {"title", a.value("title", a.value("url", ""))}, {"format", a.value("format", "b")},
+  json j = {{"id", randomId()}, {"kind", "video"}, {"url", a.value("url", "")}, {"pageUrl", a.value("pageUrl", "")}, {"title", a.value("title", a.value("url", ""))}, {"format", a.value("format", "b")},
             {"formatLabel", a.value("label", "")}, {"audioOnly", a.value("audioOnly", false)}, {"entry", a.value("entry", 1)}, {"ctx", a["ctx"]},
             {"batchId", a.value("batchId", "")}, {"batchOrder", a.value("batchOrder", 0)}, {"fileName", a.value("fileName", "")},
             {"status", "QUEUED"}, {"percent", 0}, {"speed", ""}, {"eta", ""}, {"size", ""}, {"stage", ""}, {"error", ""}, {"file", ""}, {"added", unixMs()}};
@@ -1391,7 +1420,7 @@ static void dlAction(const string& action, const string& id) {
   } else if (action == "retry" && !isFile) {
     wstring dir = g_data + L"\\work\\" + W(id);
     if (!d->proc) { string cmd = "rmdir /s /q"; SHFILEOPSTRUCTW op{}; wstring p = dir + L'\0'; op.wFunc = FO_DELETE; op.pFrom = p.c_str(); op.fFlags = FOF_NO_UI | FOF_SILENT | FOF_NOCONFIRMATION; SHFileOperationW(&op); }
-    updateDl(id, {{"status", "QUEUED"}, {"error", ""}, {"percent", 0}}, true); pumpDownloads();
+    updateDl(id, {{"status", "QUEUED"}, {"error", ""}, {"percent", 0}, {"pageFallbackTried", false}, {"allowUnsafeExt", false}}, true); pumpDownloads();
   } else if (action == "cancel" && (s == "RUNNING" || s == "QUEUED" || s == "PAUSED")) {
     updateDl(id, {{"status", "CANCELED"}, {"speed", ""}, {"eta", ""}, {"stage", ""}}, true);
     if (isFile && d->op) d->op->Cancel(); else killDl(d);
@@ -1428,7 +1457,7 @@ static void onDownloadStarting(Tab* t, ICoreWebView2DownloadStartingEventArgs* a
   args->put_Handled(TRUE);
   string id = "f" + randomId();
   json j = {{"id", id}, {"kind", "file"}, {"title", U8(name)}, {"formatLabel", "File"}, {"status", "RUNNING"}, {"percent", 0}, {"speed", ""}, {"eta", ""}, {"size", ""},
-            {"stage", ""}, {"error", ""}, {"file", U8(target)}, {"added", unixMs()}, {"url", U8(uri.w)}};
+            {"stage", ""}, {"error", ""}, {"file", U8(target)}, {"added", unixMs()}, {"url", U8(uri.w)}, {"pageUrl", t ? t->url : ""}};
   DownloadItem d; d.j = j; d.op = op;
   g_dl.insert(g_dl.begin(), d);
   auto last = std::make_shared<std::pair<ULONGLONG, INT64>>(nowMs(), 0);
@@ -2238,6 +2267,7 @@ static void handleUi(const json& m) {
     });
   }
   else if (c == "ytEnqueue") { string nid = enqueueVideo(A(0)); sendUi("panel", "downloads"); ret(nid); }
+  else if (c == "openSourceTab") { string u = A(0); if (isHttp(u)) newTab(u, true); ret(); }
   else if (c == "ytPlaylist") {  // one press: every video of the playlist goes into the queue
     json a = A(0), ctx = a.value("ctx", json::object());
     string url = a.value("url", "");
@@ -2266,7 +2296,7 @@ static void handleUi(const json& m) {
           string name = e.is_object() && e.contains("title") && e["title"].is_string() ? e["title"].get<string>() : "Video";
           string num = std::to_string(n + 1);
           if (num.size() < width) num.insert(0, width - num.size(), '0');
-          enqueueVideo({{"url", url}, {"title", num + " " + name}, {"fileName", num + " " + name}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
+          enqueueVideo({{"url", url}, {"pageUrl", a.value("pageUrl", url)}, {"title", num + " " + name}, {"fileName", num + " " + name}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
                         {"audioOnly", false}, {"entry", n + 1}, {"ctx", ctx}, {"batchId", bid}, {"batchOrder", n}});
           n++;
         }
@@ -2294,7 +2324,8 @@ static void handleUi(const json& m) {
       string num = std::to_string(++part);
       if (num.size() < 2) num = "0" + num;
       string fileName = total > 1 ? num + " " + q.value("title", "video") : q.value("title", "video");
-      enqueueVideo({{"url", q.value("url", "")}, {"title", fileName}, {"fileName", fileName}, {"format", "bv*+ba/b"}, {"label", "Best quality"}, {"audioOnly", false},
+      string page = q.value("pageUrl", ref);
+      enqueueVideo({{"url", q.value("url", "")}, {"pageUrl", page}, {"title", fileName}, {"fileName", fileName}, {"format", "bv*+ba/b"}, {"label", "Best quality"}, {"audioOnly", false},
                     {"entry", 1}, {"ctx", ref.empty() ? json::object() : json{{"referer", ref}}}, {"batchId", bid}, {"batchOrder", n}});
       n++;
     }
@@ -2310,7 +2341,7 @@ static void handleUi(const json& m) {
     for (size_t i = 0; i < urls.size() && added < 50; i++) {
       string u = trim(urls[i].get<string>());
       if (!isHttp(u)) continue;
-      enqueueVideo({{"url", u}, {"title", "Part " + std::to_string(added + 1)}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
+      enqueueVideo({{"url", u}, {"pageUrl", u}, {"title", "Part " + std::to_string(added + 1)}, {"format", "bv*+ba/b"}, {"label", "Best quality"},
                     {"audioOnly", false}, {"entry", 1}, {"ctx", json::object()}, {"batchId", bid}, {"batchOrder", added}});
       added++;
     }

@@ -70,4 +70,33 @@ class UrlUtilsTest {
         assertEquals(".site.com\tTRUE\t/\tFALSE\t2147483647\tsession\txyz=2", lines[1])
         assertEquals("", UrlUtils.netscapeCookies("site.com", null))
     }
+
+    @Test fun sniffMediaContainersAndRejectUnsafeFiles() {
+        // Valid containers (e.g. saved with a .php URL)
+        val mp4 = byteArrayOf(0, 0, 0, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+        assertEquals("mp4", UrlUtils.sniffMediaExtension(mp4))
+        val mkv = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x9F.toByte(), 0, 0, 0)
+        assertEquals("mkv", UrlUtils.sniffMediaExtension(mkv))
+        val flv = byteArrayOf('F'.code.toByte(), 'L'.code.toByte(), 'V'.code.toByte(), 1, 5, 0, 0, 0)
+        assertEquals("flv", UrlUtils.sniffMediaExtension(flv))
+        val ts = ByteArray(200).apply { this[0] = 0x47; this[188] = 0x47 }
+        assertEquals("ts", UrlUtils.sniffMediaExtension(ts))
+
+        // Unsafe / HTML / APK / EXE / PHP must be rejected
+        assertNull(UrlUtils.sniffMediaExtension("<!DOCTYPE html><html></html>".toByteArray()))
+        assertNull(UrlUtils.sniffMediaExtension("<?php echo 1; ?>".toByteArray()))
+        assertNull(UrlUtils.sniffMediaExtension(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0, 0, 0))) // PK/APK
+        assertNull(UrlUtils.sniffMediaExtension(byteArrayOf(0x4D, 0x5A, 0x90.toByte(), 0, 3, 0, 0, 0))) // MZ/EXE
+    }
+
+    @Test fun downloadItemKeepsRecoverPageUrl() {
+        val item = com.videograb.app.download.DownloadItem(
+            id = "1", url = "https://cdn.example.com/master.m3u8?ttl=123",
+            title = "Video", format = "b", formatLabel = "720p", audioOnly = false,
+            pageUrl = "https://www.example.com/view_video.php?viewkey=abc",
+        )
+        val roundTrip = com.videograb.app.download.DownloadItem.fromJson(item.toJson())
+        assertEquals("https://www.example.com/view_video.php?viewkey=abc", roundTrip.pageUrl)
+        assertEquals("https://www.example.com/view_video.php?viewkey=abc", roundTrip.recoverUrl)
+    }
 }

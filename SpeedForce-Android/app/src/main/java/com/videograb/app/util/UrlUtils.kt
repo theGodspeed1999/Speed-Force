@@ -233,6 +233,45 @@ object UrlUtils {
     /** Only real video/audio files may be saved; blocks APKs and other files a site could push. */
     fun isMediaExtension(ext: String?): Boolean = ext != null && ext.lowercase() in mediaExtensions
 
+    /**
+     * Sniffs container magic bytes when a stream endpoint returned a generic/unusual filename like `.php`.
+     * Explicitly rejects HTML, XML, PHP scripts, ZIP/APK archives and executables. Returns a safe
+     * media extension (`mp4`, `mkv`, `flv`, `ts`, `avi`, `wav`, `ogg`, `mp3`) or null.
+     */
+    fun sniffMediaExtension(header: ByteArray): String? {
+        if (header.size < 4) return null
+        // Reject text/markup/scripts & archives/executables first
+        val lead = header.copyOfRange(0, minOf(header.size, 64)).decodeToString().trimStart('\uFEFF', ' ', '\t', '\r', '\n').lowercase()
+        if (lead.startsWith("<!doctype") || lead.startsWith("<html") || lead.startsWith("<head") ||
+            lead.startsWith("<?xml") || lead.startsWith("<?php") || lead.startsWith("#!") || lead.startsWith("{")) return null
+        if (header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()) return null // PK (ZIP/APK/DOCX)
+        if (header[0] == 0x4D.toByte() && header[1] == 0x5A.toByte()) return null // MZ (Windows PE)
+        if (header[0] == 0x7F.toByte() && header[1] == 0x45.toByte() && header[2] == 0x4C.toByte() && header[3] == 0x46.toByte()) return null // ELF
+
+        // ISO Base Media (MP4/M4A/MOV): ftyp / moov / mdat / wide / free at offset 4
+        if (header.size >= 8) {
+            val box = String(header, 4, 4, Charsets.US_ASCII)
+            if (box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" || box == "free") return "mp4"
+        }
+        // EBML (WebM / MKV)
+        if (header[0] == 0x1A.toByte() && header[1] == 0x45.toByte() && header[2] == 0xDF.toByte() && header[3] == 0xA3.toByte()) return "mkv"
+        // FLV
+        if (header[0] == 0x46.toByte() && header[1] == 0x4C.toByte() && header[2] == 0x56.toByte() && header[3] == 0x01.toByte()) return "flv"
+        // Ogg
+        if (header[0] == 0x4F.toByte() && header[1] == 0x67.toByte() && header[2] == 0x67.toByte() && header[3] == 0x53.toByte()) return "ogg"
+        // RIFF (AVI / WAV)
+        if (header.size >= 12 && header[0] == 0x52.toByte() && header[1] == 0x49.toByte() && header[2] == 0x46.toByte() && header[3] == 0x46.toByte()) {
+            val kind = String(header, 8, 4, Charsets.US_ASCII)
+            if (kind == "AVI ") return "avi"
+            if (kind == "WAVE") return "wav"
+        }
+        // ID3 or raw MPEG audio frame sync
+        if (header[0] == 0x49.toByte() && header[1] == 0x44.toByte() && header[2] == 0x33.toByte()) return "mp3"
+        // MPEG-TS (0x47 sync byte every 188 bytes)
+        if (header[0] == 0x47.toByte() && (header.size < 189 || header[188] == 0x47.toByte())) return "ts"
+        return null
+    }
+
     fun isHttp(url: String?): Boolean =
         url != null && (url.startsWith("http://", true) || url.startsWith("https://", true))
 }

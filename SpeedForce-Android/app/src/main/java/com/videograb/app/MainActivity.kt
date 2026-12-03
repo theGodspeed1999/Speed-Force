@@ -260,6 +260,12 @@ class MainActivity : ComponentActivity(), TabListener {
         screen = index
     }
 
+    fun openPageInBrowser(url: String) {
+        if (!UrlUtils.isHttp(url)) return
+        screen = 0
+        tabs.newTab(url)
+    }
+
     private fun askPermissions() {
         val wanted = ArrayList<String>()
         if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
@@ -336,20 +342,21 @@ class MainActivity : ComponentActivity(), TabListener {
 
     override fun onVideoQueued(tab: BrowserTab, frameUrl: String, src: String, title: String, seconds: Double) {
         val key = if (UrlUtils.isHttp(src)) src else "$src ${tab.url} ${seconds.toInt()}"
-        if (!DownloadQueue.add(key, title.ifBlank { tab.title })) {
+        val tabPageUrl = tab.url
+        if (!DownloadQueue.add(key, title.ifBlank { tab.title }, pageUrl = tabPageUrl)) {
             val full = DownloadQueue.items.size >= DownloadQueue.MAX
             Toast.makeText(this, if (full) "The download list is full (50)" else "Already in the download list", Toast.LENGTH_SHORT).show()
             return
         }
         Toast.makeText(this, "Added to the download list (${DownloadQueue.items.size}). Menu, Downloads to get them all.", Toast.LENGTH_SHORT).show()
         val request = PickRequest(
-            pageUrl = tab.url, frameUrl = frameUrl.takeIf { it != tab.url }, directUrl = src.takeIf { UrlUtils.isHttp(it) },
+            pageUrl = tabPageUrl, frameUrl = frameUrl.takeIf { it != tabPageUrl }, directUrl = src.takeIf { UrlUtils.isHttp(it) },
             title = title, streams = tab.streams.toList(), durationHint = seconds.toInt(), seconds = seconds,
             liveStreams = { tab.streams.toList() },
         )
         lifecycleScope.launch {
             val found = picker.addressOf(request)
-            if (found == null) DownloadQueue.remove(key) else DownloadQueue.resolved(key, found.url, found.ctx)
+            if (found == null) DownloadQueue.remove(key) else DownloadQueue.resolved(key, found.url, found.ctx, pageUrl = tabPageUrl)
         }
     }
 
@@ -400,7 +407,7 @@ class MainActivity : ComponentActivity(), TabListener {
                 return
             }
             val ctx = com.videograb.app.engine.RequestContext.capture(applicationContext, listOf(url, tab.url), tab.url.takeIf { UrlUtils.isHttp(it) })
-            com.videograb.app.download.DownloadManager.enqueueDirect(url, ctx)
+            com.videograb.app.download.DownloadManager.enqueueDirect(url, ctx, pageUrl = tab.url)
             Toast.makeText(this, "Downloading file… see Downloads", Toast.LENGTH_SHORT).show()
             return
         }

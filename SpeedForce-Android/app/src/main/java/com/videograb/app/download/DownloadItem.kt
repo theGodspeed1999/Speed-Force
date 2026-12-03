@@ -1,6 +1,7 @@
 package com.videograb.app.download
 
 import com.videograb.app.engine.RequestContext
+import com.videograb.app.util.UrlUtils
 import org.json.JSONObject
 
 enum class Status { QUEUED, RUNNING, PAUSED, DONE, FAILED, CANCELED }
@@ -30,15 +31,20 @@ data class DownloadItem(
     val direct: Boolean = false,
     val batchId: String = "",
     val batchOrder: Int = 0,
+    /** The webpage the download came from, kept so expired stream links can be refreshed or reopened. */
+    val pageUrl: String = "",
+    val pageFallbackTried: Boolean = false,
+    val allowUnsafeExt: Boolean = false,
 ) {
     val isActive get() = status == Status.QUEUED || status == Status.RUNNING
+    val recoverUrl: String get() = pageUrl.takeIf { UrlUtils.isHttp(it) } ?: ctx.referer?.takeIf { UrlUtils.isHttp(it) } ?: url
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("url", url); put("title", title); put("format", format)
         put("formatLabel", formatLabel); put("audioOnly", audioOnly); put("entry", entryIndex)
         put("status", status.name); put("percent", percent.toDouble()); put("sizeText", sizeText)
         put("error", error); put("savedUri", savedUri); put("createdAt", createdAt); put("single", singleConnection); put("direct", direct)
-        put("batchId", batchId); put("batchOrder", batchOrder)
+        put("batchId", batchId); put("batchOrder", batchOrder); put("pageUrl", pageUrl)
         put("referer", ctx.referer ?: ""); put("ua", ctx.userAgent ?: ""); put("origin", ctx.origin ?: "")
         put("cookies", JSONObject(ctx.cookies as Map<*, *>))
         put("lang", ctx.acceptLanguage ?: "")
@@ -65,6 +71,7 @@ data class DownloadItem(
                 error = o.optString("error"), savedUri = o.optString("savedUri"), createdAt = o.optLong("createdAt"),
                 singleConnection = o.optBoolean("single"), direct = o.optBoolean("direct"),
                 batchId = o.optString("batchId"), batchOrder = o.optInt("batchOrder"),
+                pageUrl = o.optString("pageUrl"),
             )
         }
     }

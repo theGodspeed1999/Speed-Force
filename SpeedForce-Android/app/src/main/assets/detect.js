@@ -117,27 +117,32 @@
   // Blocking them often breaks the player, so they are allowed to run but are muted,
   // fast-forwarded to the end and their "Skip" button is pressed: the player then starts the real video.
   var AD_PLAYER = '.vjs-ad-playing,.vjs-ad-loading,.jw-flag-ads,.ima-ad-container,[id*="ima-ad-container"],' +
-    '.plyr--ad,.fp-ad,.is-ad-visible,.fluid_ad_playing,.ts-im-container';
+    '.plyr--ad,.fp-ad,.is-ad-visible,.fluid_ad_playing,.ts-im-container,.mgp_preRoll,.mgp_ad,.video-ads,' +
+    '[class*="preroll"],[class*="preRoll"],[class*="ad-playing"],[class*="adPlaying"],[data-ad-playing="true"]';
   var SKIP_SEL = '.vast-skip-button,.videoAdUiSkipButton,.skip_button,.jw-skip,.fp-ad-skip,.ytp-ad-skip-button,' +
     '.ytp-ad-skip-button-modern,[class*="skip-ad"],[class*="skipAd"],[class*="ad-skip"],[class*="adSkip"]';
   var SKIP_TEXT = /^\s*(skip|skip ads?|skip ad now|skip video|skip this ad|close ad|skip now)\s*[›»>▶︎→]*\s*$/i;
   // Any player: while an ad runs it says so ("Skip ad in 3", "Ad - 00:28", "Ad 1 of 2")
-  var AD_NOTE = /skip ad|skip in \d|skip this ad|\bad\s*[-–—:·]\s*\d{1,2}:\d\d|\bads?\s*\d+\s*(of|\/)\s*\d+|your video (will|starts)|video (will )?(play|start)s? (in|after)|ad ends in|after (this|the) ad/i;
+  var AD_NOTE = /skip ad|skip in \d|skip this ad|\bad\s*[-–—:·]?\s*\d{1,2}:\d\d|\bads?\s*\d+\s*(of|\/)\s*\d+|your video (will|starts)|video (will )?(play|start)s? (in|after)|ad ends in|after (this|the) ad/i;
   function playerSaysAd(v) {
     var now = Date.now();
-    if (v.__vgSaysAt && now - v.__vgSaysAt < 1200) return v.__vgSays;
+    if (v.__vgSaysAt && now - v.__vgSaysAt < 350) return v.__vgSays;
     v.__vgSaysAt = now;
     v.__vgSays = playerSaysAdNow(v);
     return v.__vgSays;
   }
   function playerSaysAdNow(v) {
     try {
-      if (v.paused || !v.offsetWidth) return false;
+      if (!v.offsetWidth) return false;
       var up = v.parentElement;
       for (var k = 0; k < 6 && up && up !== document.body; k++, up = up.parentElement) {
         // Stop at the edge of the player: below it are comments and titles that may say anything
         if (up.offsetHeight > v.offsetHeight * 1.5 + 80) return false;
-        if (AD_NOTE.test((up.innerText || '').slice(0, 500))) return true;
+        if (AD_NOTE.test((up.innerText || '').slice(0, 600))) return true;
+        var skips = up.querySelectorAll(SKIP_SEL);
+        for (var j = 0; j < skips.length; j++) {
+          if (!skips[j].getAttribute('data-videograb') && skips[j].offsetParent) return true;
+        }
       }
     } catch (e) {}
     return false;
@@ -1028,6 +1033,7 @@
       e.preventDefault();
       e.stopPropagation();
       if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      if (isAdVideo(v, false)) { place(); return; }
       if (WAKE && v.paused) wake();
       send({ t: 'video', frame: location.href, src: srcOf(v), title: document.title || '', dur: v.duration || 0, p: Math.min(v.videoWidth, v.videoHeight) || 0 });
       if (MULTI) { v.__vgAddedKey = videoKey(v); buttonLook(v); }
@@ -1055,8 +1061,8 @@
       v.__vgButton = makeButton(v);
       tracked.push(v);
       var s = srcOf(v);
-      if (/^https?:/i.test(s)) reportStream(s);
-      v.addEventListener('loadedmetadata', function () { var u = srcOf(this); if (/^https?:/i.test(u)) reportStream(u); });
+      if (!isAdVideo(v, false) && /^https?:/i.test(s)) reportStream(s);
+      v.addEventListener('loadedmetadata', function () { var u = srcOf(this); if (!isAdVideo(this, false) && /^https?:/i.test(u)) reportStream(u); });
       v.addEventListener('play', place);
       v.addEventListener('pause', place);
       v.addEventListener('ended', place);
@@ -1093,9 +1099,11 @@
       }
       var r = v.getBoundingClientRect();
       var now = Date.now();
-      if (!v.paused && !v.ended && v.readyState > 0) v.__vgPlayedAt = now;
-      var playing = !!v.__vgPlayedAt && !v.ended && now - v.__vgPlayedAt < HOLD_MS;
-      var inAd = v.closest && v.closest('[data-vgad]');
+      var adPlaying = isAdVideo(v, false);
+      if (adPlaying) v.__vgPlayedAt = 0;
+      else if (!v.paused && !v.ended && v.readyState > 0) v.__vgPlayedAt = now;
+      var playing = !adPlaying && !!v.__vgPlayedAt && !v.ended && now - v.__vgPlayedAt < HOLD_MS;
+      var inAd = (v.closest && v.closest('[data-vgad]')) || adPlaying;
       // a clip that is a link is a preview or an advert; a silent live picture is a cam bubble
       var notYours = !!v.closest('a[href]') || isBannerLoop(v) || (v.muted && v.duration === Infinity) || H < 150;
       var visible = !inAd && !notYours && playing && r.width >= 80 && r.height >= 50 && r.bottom > 0 && r.right > 0 && r.top < H && r.left < W;

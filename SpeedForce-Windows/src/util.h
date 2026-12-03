@@ -236,6 +236,39 @@ inline bool isMediaExt(string ext) {
   if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
   return M.count(lower(ext)) > 0;
 }
+inline string sniffMediaExt(const wstring& filePath) {
+  FILE* f = _wfopen(filePath.c_str(), L"rb");
+  if (!f) return "";
+  unsigned char h[512];
+  size_t n = fread(h, 1, sizeof(h), f);
+  fclose(f);
+  if (n < 4) return "";
+  size_t i = 0;
+  if (n >= 3 && h[0] == 0xEF && h[1] == 0xBB && h[2] == 0xBF) i = 3;
+  while (i < n && (h[i] == ' ' || h[i] == '\t' || h[i] == '\r' || h[i] == '\n')) i++;
+  string lead;
+  for (size_t k = i; k < n && lead.size() < 16; k++) lead += (char)std::tolower(h[k]);
+  if (startsWith(lead, "<!doctype") || startsWith(lead, "<html") || startsWith(lead, "<head") ||
+      startsWith(lead, "<?xml") || startsWith(lead, "<?php") || startsWith(lead, "#!") || startsWith(lead, "{")) return "";
+  if (h[0] == 0x50 && h[1] == 0x4B) return ""; // PK (ZIP/APK)
+  if (h[0] == 0x4D && h[1] == 0x5A) return ""; // MZ (EXE)
+  if (h[0] == 0x7F && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') return "";
+  if (n >= 8) {
+    string box((char*)h + 4, 4);
+    if (box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" || box == "free") return "mp4";
+  }
+  if (h[0] == 0x1A && h[1] == 0x45 && h[2] == 0xDF && h[3] == 0xA3) return "mkv";
+  if (h[0] == 'F' && h[1] == 'L' && h[2] == 'V' && h[3] == 0x01) return "flv";
+  if (h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S') return "ogg";
+  if (n >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F') {
+    string kind((char*)h + 8, 4);
+    if (kind == "AVI ") return "avi";
+    if (kind == "WAVE") return "wav";
+  }
+  if (h[0] == 'I' && h[1] == 'D' && h[2] == '3') return "mp3";
+  if (h[0] == 0x47 && (n < 189 || h[188] == 0x47)) return "ts";
+  return "";
+}
 inline bool isRotatingAdLoader(const string& url) {
   size_t i = url.find("://");
   if (i == string::npos) return false;

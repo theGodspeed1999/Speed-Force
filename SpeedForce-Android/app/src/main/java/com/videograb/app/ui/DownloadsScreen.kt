@@ -3,8 +3,11 @@ package com.videograb.app.ui
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -35,9 +38,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -175,13 +180,16 @@ fun DownloadsScreen(activity: MainActivity) {
                 color = Color.Gray, modifier = Modifier.padding(top = 12.dp),
             )
         }
-        items(items, key = { "d" + it.id }) { Box(Modifier.padding(top = 8.dp)) { DownloadRow(it) } }
+        items(items, key = { "d" + it.id }) { Box(Modifier.padding(top = 8.dp)) { DownloadRow(activity, it) } }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DownloadRow(item: DownloadItem) {
+private fun DownloadRow(activity: MainActivity, item: DownloadItem) {
     val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val sourceUrl = item.recoverUrl
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text(item.title, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -194,6 +202,29 @@ private fun DownloadRow(item: DownloadItem) {
                 Status.CANCELED -> "Cancelled"
             }
             Text("${item.formatLabel} · $statusText", fontSize = 12.sp, color = Color.Gray)
+            if (UrlUtils.isHttp(sourceUrl)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                ) {
+                    Text(
+                        sourceUrl,
+                        modifier = Modifier.weight(1f).clickable { activity.openPageInBrowser(sourceUrl) },
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        textDecoration = TextDecoration.Underline,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(sourceUrl))
+                            Toast.makeText(ctx, "Link copied", Toast.LENGTH_SHORT).show()
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) { Text("Copy", fontSize = 11.sp) }
+                }
+            }
             if (item.status == Status.RUNNING || item.status == Status.PAUSED) {
                 LinearProgressIndicator(
                     progress = { (item.percent / 100f).coerceIn(0f, 1f) },
@@ -211,7 +242,7 @@ private fun DownloadRow(item: DownloadItem) {
             if (item.status == Status.FAILED && item.error.isNotEmpty()) {
                 Text(item.error, fontSize = 12.sp, color = MaterialTheme.colorScheme.error, maxLines = 4, overflow = TextOverflow.Ellipsis)
             }
-            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+            FlowRow(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
                 when (item.status) {
                     Status.RUNNING, Status.QUEUED -> {
                         TextButton({ DownloadManager.pause(item.id) }) { Text("Pause") }
@@ -219,10 +250,17 @@ private fun DownloadRow(item: DownloadItem) {
                     }
                     Status.PAUSED -> {
                         TextButton({ DownloadManager.resume(item.id) }) { Text("Resume") }
+                        if (UrlUtils.isHttp(sourceUrl)) {
+                            TextButton({ activity.openPageInBrowser(sourceUrl) }) { Text("Open page") }
+                        }
                         TextButton({ DownloadManager.cancel(item.id) }) { Text("Cancel") }
                     }
                     Status.FAILED, Status.CANCELED -> {
                         TextButton({ DownloadManager.retry(item.id) }) { Text("Retry") }
+                        if (UrlUtils.isHttp(sourceUrl)) {
+                            TextButton({ activity.picker.open(PickRequest(pageUrl = sourceUrl, title = item.title)) }) { Text("Re-link") }
+                            TextButton({ activity.openPageInBrowser(sourceUrl) }) { Text("Open page") }
+                        }
                         TextButton({ DownloadManager.remove(item.id) }) { Text("Remove") }
                     }
                     Status.DONE -> {
