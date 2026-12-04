@@ -17,16 +17,36 @@ import java.io.ByteArrayOutputStream
 object ImageSearch {
     private const val MAX_SIDE = 1280
 
-    /** The page that uploads [uri] to Lens, or null when the picture can't be read. */
-    fun pageFor(resolver: ContentResolver, uri: Uri): String? {
+    val ENGINES = listOf("Google Lens", "Yandex", "TinEye")
+
+    /** The site the upload page belongs to (so the answer can be read and its links work). */
+    fun siteFor(engine: String): String = when (engine) {
+        "Yandex" -> "https://yandex.com/"
+        "TinEye" -> "https://tineye.com/"
+        else -> "https://lens.google.com/"
+    }
+
+    /** The page that uploads [uri] to the chosen engine, or null when the picture can't be read. */
+    fun pageFor(resolver: ContentResolver, uri: Uri, engine: String = "Google Lens"): String? {
         val jpeg = runCatching { shrink(resolver, uri) }.getOrNull() ?: return null
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-        val action = "https://lens.google.com/v3/upload?hl=en&ep=ccm&s=&st=${System.currentTimeMillis()}"
-        return """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<body style="background:#1b1c22;color:#ddd;font:16px sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">Searching with Google Lens…
-<form id="f" method="POST" action="$action" enctype="multipart/form-data"><input type="file" name="encoded_image" id="i" hidden></form>
-<script>
-var b=atob("$b64"),a=new Uint8Array(b.length);for(var k=0;k<b.length;k++)a[k]=b.charCodeAt(k);
+        val head = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<body style="background:#1b1c22;color:#ddd;font:16px sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><span id="m">Searching with $engine…</span>"""
+        val file = """var b=atob("$b64"),a=new Uint8Array(b.length);for(var k=0;k<b.length;k++)a[k]=b.charCodeAt(k);
+var blob=new Blob([a],{type:"image/jpeg"});"""
+        if (engine == "Yandex") {
+            // Yandex answers the upload with the address of the results page; open that
+            return head + """<script>$file
+var fd=new FormData();fd.append("upfile",blob,"blob");
+fetch("https://yandex.com/images/search?rpt=imageview&format=json&request="+encodeURIComponent('{"blocks":[{"block":"b-page_type_search-by-image__link"}]}'),{method:"POST",body:fd})
+.then(function(r){return r.json()}).then(function(j){location.href="https://yandex.com/images/search?"+j.blocks[0].params.url})
+.catch(function(e){document.getElementById("m").textContent="Yandex did not answer ("+e+"). Try again or pick another engine in Settings."});
+</script>"""
+        }
+        val action = if (engine == "TinEye") "https://tineye.com/search" else "https://lens.google.com/v3/upload?hl=en&ep=ccm&s=&st=${System.currentTimeMillis()}"
+        val field = if (engine == "TinEye") "image" else "encoded_image"
+        return head + """<form id="f" method="POST" action="$action" enctype="multipart/form-data"><input type="file" name="$field" id="i" hidden></form>
+<script>$file
 var d=new DataTransfer();d.items.add(new File([a],"image.jpg",{type:"image/jpeg"}));
 document.getElementById("i").files=d.files;document.getElementById("f").submit();
 </script>"""

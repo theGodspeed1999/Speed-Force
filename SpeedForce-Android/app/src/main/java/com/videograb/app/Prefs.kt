@@ -87,6 +87,7 @@ object Prefs {
 
     /** "speedforce://start" = the Speed Force start page (stats + top sites), or a web address. */
     var homePage by pref("home", "speedforce://start")
+    var pictureSearch by pref("picSearch", "Google Lens")
 
     /** SYSTEM, LIGHT or DARK. */
     var themeMode by pref("theme", "SYSTEM")

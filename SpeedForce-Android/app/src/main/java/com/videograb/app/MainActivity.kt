@@ -116,17 +116,19 @@ class MainActivity : ComponentActivity(), TabListener {
 
     /** Shrink the picture, then open Google Lens' results in a new tab; tapping a result opens it there. */
     private fun searchByImage(uri: android.net.Uri, temp: java.io.File?) {
+        val engine = Prefs.pictureSearch.takeIf { it in com.videograb.app.browser.ImageSearch.ENGINES } ?: "Google Lens"
         lifecycleScope.launch {
             val html = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                com.videograb.app.browser.ImageSearch.pageFor(contentResolver, uri).also { temp?.delete() }
+                com.videograb.app.browser.ImageSearch.pageFor(contentResolver, uri, engine).also { temp?.delete() }
             }
             if (html == null) {
                 Toast.makeText(this@MainActivity, "Couldn't read that picture", Toast.LENGTH_LONG).show()
                 return@launch
             }
             screen = 0
-            Toast.makeText(this@MainActivity, "Sending the picture to Google Lens…", Toast.LENGTH_SHORT).show()
-            tabs.newTab("https://lens.google.com/").loadHtml("https://lens.google.com/", html)
+            Toast.makeText(this@MainActivity, "Sending the picture to $engine…", Toast.LENGTH_SHORT).show()
+            val site = com.videograb.app.browser.ImageSearch.siteFor(engine)
+            tabs.newTab(site).loadHtml(site, html)
         }
     }
 

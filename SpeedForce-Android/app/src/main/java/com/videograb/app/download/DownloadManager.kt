@@ -362,6 +362,7 @@ object DownloadManager {
                     update(id, save = true) {
                         it.copy(
                             status = Status.QUEUED, url = cur.pageUrl, pageFallbackTried = true,
+                            error = "First try: " + Engine.shortError(e).take(160),
                             singleConnection = false, percent = 0f, speed = "", eta = "",
                             ctx = it.ctx.copy(referer = null, origin = null),
                             stage = "Refreshing link from page…",
@@ -389,7 +390,9 @@ object DownloadManager {
                 } else {
                     Log.e(TAG, "download failed", e)
                     update(id, save = true) {
-                        it.copy(status = Status.FAILED, error = Engine.shortError(e), speed = "", eta = "", stage = "")
+                        val first = it.error.takeIf { m -> it.pageFallbackTried && m.startsWith("First try: ") }
+                        val now = Engine.shortError(e)
+                        it.copy(status = Status.FAILED, error = if (first != null) "$first\nThen from the page: $now" else now, speed = "", eta = "", stage = "")
                     }
                     notifyFinished(id, false)
                 }

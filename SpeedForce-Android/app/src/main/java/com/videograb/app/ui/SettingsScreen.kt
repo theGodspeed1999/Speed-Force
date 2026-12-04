@@ -261,6 +261,14 @@ fun SettingsScreen(activity: MainActivity) {
                 OutlinedTextField(home, { home = it }, label = { Text("Home page address") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 TextButton({ Prefs.homePage = home.trim().ifEmpty { "https://www.google.com/" }; Toast.makeText(ctx, "Home page saved", Toast.LENGTH_SHORT).show() }) { Text("Save home page") }
             }
+            Text("Search by picture (Lens button)", fontSize = 13.sp)
+            var pic by remember { mutableStateOf(Prefs.pictureSearch) }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                com.videograb.app.browser.ImageSearch.ENGINES.forEach { name ->
+                    FilterChip(pic == name, { pic = name; Prefs.pictureSearch = name }, label = { Text(name) })
+                }
+            }
+            Text("Google Lens hides or blocks adult pictures. Yandex and TinEye do not filter.", fontSize = 12.sp, color = Color.Gray)
             Text("Search engine", fontSize = 13.sp)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 UrlUtils.engines.keys.forEach { name ->
