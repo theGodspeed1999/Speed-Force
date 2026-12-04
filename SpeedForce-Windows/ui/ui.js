@@ -306,8 +306,8 @@ function downloadsView() {
     else {
       if (!/^f/.test(d.id)) act('Retry', () => cmd('dl', 'retry', d.id), true);
       if (srcUrl) {
+        act('Revisit', () => cmd('openSourceTab', srcUrl));
         if (!/^f/.test(d.id)) act('Re-link', () => openPicker({ pageUrl: srcUrl, title: d.title || '' }));
-        act('Open page', () => cmd('openSourceTab', srcUrl));
       }
       act('Remove', () => cmd('dl', 'remove', d.id));
     }

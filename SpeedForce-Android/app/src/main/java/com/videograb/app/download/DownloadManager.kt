@@ -80,7 +80,22 @@ object DownloadManager {
     private val workRoot get() = File(app.getExternalFilesDir(null) ?: app.filesDir, "work")
     private fun workDir(id: String) = File(workRoot, id)
 
+    /** The same video (address, playlist number, video or audio) already waiting, running, paused or saved. */
+    private fun duplicateOf(url: String, entryIndex: Int, audioOnly: Boolean, direct: Boolean = false): DownloadItem? =
+        _items.value.firstOrNull {
+            it.url == url && it.entryIndex == entryIndex && it.audioOnly == audioOnly && it.direct == direct &&
+                (it.status == Status.QUEUED || it.status == Status.RUNNING || it.status == Status.PAUSED || it.status == Status.DONE)
+        }
+
+    private fun duplicateNote(count: Int) {
+        if (count <= 0) return
+        val text = if (count == 1) "Already in your downloads. Remove it from the list to download it again."
+        else "$count videos are already in your downloads and were skipped."
+        android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(app, text, android.widget.Toast.LENGTH_LONG).show() }
+    }
+
     fun enqueue(url: String, title: String, option: DownloadOption, ctx: RequestContext, entryIndex: Int = 1, pageUrl: String = ""): DownloadItem {
+        duplicateOf(url, entryIndex, option.audioOnly)?.let { duplicateNote(1); return it }
         val item = DownloadItem(
             id = UUID.randomUUID().toString().take(12), url = url, title = title.ifBlank { url },
             format = option.format, formatLabel = option.label, audioOnly = option.audioOnly,
@@ -93,7 +108,9 @@ object DownloadManager {
 
     /** Queues multiple video URLs at highest quality. */
     fun enqueueBatch(urls: List<String>): List<DownloadItem> {
-        val clean = urls.map { it.trim() }.filter { UrlUtils.isHttp(it) }.distinct().take(50)
+        val wanted = urls.map { it.trim() }.filter { UrlUtils.isHttp(it) }.distinct().take(50)
+        val clean = wanted.filter { duplicateOf(it, 1, false) == null }
+        duplicateNote(wanted.size - clean.size)
         if (clean.isEmpty()) return emptyList()
         val batchId = UUID.randomUUID().toString().take(8)
         val created = clean.mapIndexed { idx, u ->
@@ -120,7 +137,10 @@ object DownloadManager {
         if (titles.isEmpty()) return 0
         val batchId = UUID.randomUUID().toString().take(8)
         val width = maxOf(2, titles.size.toString().length)
-        val created = titles.mapIndexed { idx, name ->
+        val have = titles.indices.filter { duplicateOf(url, it + 1, false) != null }.toSet()
+        duplicateNote(have.size)
+        val created = titles.mapIndexedNotNull { idx, name ->
+            if (idx in have) return@mapIndexedNotNull null
             DownloadItem(
                 id = UUID.randomUUID().toString().take(12), url = url,
                 title = (idx + 1).toString().padStart(width, '0') + " " + name.take(70),
@@ -135,7 +155,9 @@ object DownloadManager {
 
     /** The multiple download list: each video keeps the address and headers it was found with. */
     fun enqueueQueued(videos: List<QueuedVideo>): Int {
-        val ready = videos.filter { it.url.isNotEmpty() && it.ctx != null }
+        val valid = videos.filter { it.url.isNotEmpty() && it.ctx != null }
+        val ready = valid.filter { duplicateOf(it.url, 1, false) == null }
+        duplicateNote(valid.size - ready.size)
         if (ready.isEmpty()) return 0
         val batchId = UUID.randomUUID().toString().take(8)
         val created = ready.mapIndexed { idx, v ->
@@ -160,6 +182,7 @@ object DownloadManager {
 
     /** Any file that is not a video: downloaded as it is and saved to the phone's Downloads folder. */
     fun enqueueDirect(url: String, ctx: RequestContext, pageUrl: String = ""): DownloadItem {
+        duplicateOf(url, 1, false, direct = true)?.let { duplicateNote(1); return it }
         val guess = android.net.Uri.parse(url).lastPathSegment?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
         val item = DownloadItem(
             id = UUID.randomUUID().toString().take(12), url = url, title = guess?.takeIf { it.isNotBlank() } ?: url,
@@ -326,13 +349,14 @@ object DownloadManager {
                 UrlUtils.isHttp(cur.pageUrl) && cur.pageUrl != cur.url &&
                 (err.contains("410") || err.contains("403") || err.contains("404") || err.contains("401") ||
                     err.contains("Gone", ignoreCase = true) || err.contains("HTTP Error 4") ||
-                    err.contains("Unable to download webpage") || err.contains("unusual", ignoreCase = true))
+                    err.contains("Unable to download webpage"))
             when (cur?.status) {
                 Status.PAUSED -> update(id, save = true) { it.copy(speed = "", eta = "", stage = "") }
                 Status.CANCELED -> { dir.deleteRecursively(); persist() }
                 null -> dir.deleteRecursively()
                 else -> if (canPageFallback) {
-                    // Captured stream token expired (410/403) or had an unusual URL (e.g. .php): re-extract from the webpage
+                    // Captured stream token expired (410/403/404): re-extract from the webpage.
+                    // (An unusual .php address is retried below with the same, still fresh, stream address.)
                     Log.w(TAG, "stream failed, falling back to pageUrl: ${cur.pageUrl}")
                     dir.deleteRecursively()
                     update(id, save = true) {

@@ -100,8 +100,36 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
             canvas.scale(scale, scale)
             webView.draw(canvas)
             thumb = bmp.asImageBitmap()
+            saveThumb(bmp)
         } catch (e: Throwable) {
             Log.w("BrowserTab", "capture failed: $e")
+        }
+    }
+
+    // Tab pictures are kept on disk per page address, so tabs restored after a restart show the page, not only its name.
+    private fun thumbFile(address: String): java.io.File? {
+        if (address.isBlank() || address.startsWith("speedforce:")) return null
+        return java.io.File(context.cacheDir, "tabthumbs/" + Integer.toHexString(address.hashCode()) + ".jpg")
+    }
+
+    private fun saveThumb(bmp: android.graphics.Bitmap) {
+        try {
+            if (com.videograb.app.Prefs.privateMode) return
+            val f = thumbFile(url) ?: return
+            f.parentFile?.mkdirs()
+            f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, it) }
+        } catch (e: Throwable) {
+            Log.w("BrowserTab", "thumb save failed: $e")
+        }
+    }
+
+    private fun loadThumb(address: String) {
+        try {
+            if (com.videograb.app.Prefs.privateMode) return
+            val f = thumbFile(address)?.takeIf { it.exists() } ?: return
+            android.graphics.BitmapFactory.decodeFile(f.path)?.let { thumb = it.asImageBitmap() }
+        } catch (e: Throwable) {
+            Log.w("BrowserTab", "thumb load failed: $e")
         }
     }
 
@@ -263,6 +291,7 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         pendingUrl = target
         url = target
         title = UrlUtils.host(target) ?: target
+        if (thumb == null) loadThumb(target)
     }
 
     fun loadPending() {

@@ -155,8 +155,11 @@ fun DownloadsScreen(activity: MainActivity) {
                             onClick = {
                                 val urls = batchLinks.lineSequence().mapNotNull { UrlUtils.extractUrl(it) ?: UrlUtils.toUrlOrSearch(it).takeIf { u -> !u.contains("duckduckgo.com/?q=") } }.toList()
                                 val added = DownloadManager.enqueueBatch(urls)
-                                if (added.isEmpty()) Toast.makeText(ctx, "No valid video links found", Toast.LENGTH_SHORT).show()
-                                else { Toast.makeText(ctx, "Queued ${added.size} videos at best quality", Toast.LENGTH_SHORT).show(); batchLinks = "" }
+                                // links that were all skipped as duplicates already got their own message
+                                if (added.isEmpty()) {
+                                    if (urls.none { UrlUtils.isHttp(it) }) Toast.makeText(ctx, "No valid video links found", Toast.LENGTH_SHORT).show()
+                                    else batchLinks = ""
+                                } else { Toast.makeText(ctx, "Queued ${added.size} videos at best quality", Toast.LENGTH_SHORT).show(); batchLinks = "" }
                             },
                             enabled = batchLinks.isNotBlank(),
                             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32), contentColor = Color.White),
@@ -258,8 +261,9 @@ private fun DownloadRow(activity: MainActivity, item: DownloadItem) {
                     Status.FAILED, Status.CANCELED -> {
                         TextButton({ DownloadManager.retry(item.id) }) { Text("Retry") }
                         if (UrlUtils.isHttp(sourceUrl)) {
+                            // Revisit: open the page the video came from, look at it, and download it again by hand
+                            TextButton({ activity.openPageInBrowser(sourceUrl) }) { Text("Revisit") }
                             TextButton({ activity.picker.open(PickRequest(pageUrl = sourceUrl, title = item.title)) }) { Text("Re-link") }
-                            TextButton({ activity.openPageInBrowser(sourceUrl) }) { Text("Open page") }
                         }
                         TextButton({ DownloadManager.remove(item.id) }) { Text("Remove") }
                     }
