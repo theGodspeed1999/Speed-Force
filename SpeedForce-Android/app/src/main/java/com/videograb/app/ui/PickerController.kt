@@ -312,7 +312,8 @@ class PickerController(private val context: Context, private val scope: Coroutin
         val r = ui as? PickerUi.Ready ?: return
         val info = r.infos[r.entry]
         val sourcePage = pageUrl.takeIf { UrlUtils.isHttp(it) } ?: info.webpageUrl.takeIf { UrlUtils.isHttp(it) } ?: ""
-        DownloadManager.enqueue(r.candidate.url, info.title, option, r.candidate.ctx, r.entry + 1, pageUrl = sourcePage)
+        val alt = if (r.candidate.isStream) null else r.others.firstOrNull { it.isStream && !UrlUtils.looksLikePreviewClip(it.url) }
+        DownloadManager.enqueue(r.candidate.url, info.title, option, r.candidate.ctx, r.entry + 1, pageUrl = sourcePage, altUrl = alt?.url ?: "", altCtx = alt?.ctx)
         job?.cancel()
         ui = PickerUi.Hidden
     }

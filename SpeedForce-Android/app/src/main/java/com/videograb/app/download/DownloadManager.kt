@@ -94,12 +94,12 @@ object DownloadManager {
         android.os.Handler(android.os.Looper.getMainLooper()).post { android.widget.Toast.makeText(app, text, android.widget.Toast.LENGTH_LONG).show() }
     }
 
-    fun enqueue(url: String, title: String, option: DownloadOption, ctx: RequestContext, entryIndex: Int = 1, pageUrl: String = ""): DownloadItem {
+    fun enqueue(url: String, title: String, option: DownloadOption, ctx: RequestContext, entryIndex: Int = 1, pageUrl: String = "", altUrl: String = "", altCtx: RequestContext? = null): DownloadItem {
         duplicateOf(url, entryIndex, option.audioOnly)?.let { duplicateNote(1); return it }
         val item = DownloadItem(
             id = UUID.randomUUID().toString().take(12), url = url, title = title.ifBlank { url },
             format = option.format, formatLabel = option.label, audioOnly = option.audioOnly,
-            entryIndex = entryIndex, ctx = ctx, pageUrl = pageUrl,
+            entryIndex = entryIndex, ctx = ctx, pageUrl = pageUrl, altUrl = altUrl, altCtx = altCtx,
         )
         edit { listOf(item) + it }
         pump()
@@ -354,7 +354,19 @@ object DownloadManager {
                 Status.PAUSED -> update(id, save = true) { it.copy(speed = "", eta = "", stage = "") }
                 Status.CANCELED -> { dir.deleteRecursively(); persist() }
                 null -> dir.deleteRecursively()
-                else -> if (canPageFallback) {
+                else -> if (cur.altUrl.isNotBlank() && cur.altCtx != null && cur.url != cur.altUrl &&
+                    (err.contains("403") || err.contains("Unable to download webpage"))) {
+                    // The site refuses the page for the download engine: use the video link the browser caught
+                    Log.w(TAG, "page refused, using the captured video link")
+                    dir.deleteRecursively()
+                    update(id, save = true) {
+                        it.copy(
+                            status = Status.QUEUED, url = it.altUrl, ctx = it.altCtx!!, format = "bv*+ba/b", entryIndex = 1,
+                            altUrl = "", altCtx = null, singleConnection = false, percent = 0f, speed = "", eta = "",
+                            error = "First try: " + Engine.shortError(e).take(160), stage = "Using the captured video link…",
+                        )
+                    }
+                } else if (canPageFallback) {
                     // Captured stream token expired (410/403/404): re-extract from the webpage.
                     // (An unusual .php address is retried below with the same, still fresh, stream address.)
                     Log.w(TAG, "stream failed, falling back to pageUrl: ${cur.pageUrl}")
@@ -391,7 +403,9 @@ object DownloadManager {
                     Log.e(TAG, "download failed", e)
                     update(id, save = true) {
                         val first = it.error.takeIf { m -> it.pageFallbackTried && m.startsWith("First try: ") }
-                        val now = Engine.shortError(e)
+                        val raw = Engine.shortError(e)
+                        val now = if (raw.contains("Unable to download webpage") && raw.contains("403"))
+                            raw + "\nThis site refuses the page for the download engine. Play the video in the browser first, then tap Download." else raw
                         it.copy(status = Status.FAILED, error = if (first != null) "$first\nThen from the page: $now" else now, speed = "", eta = "", stage = "")
                     }
                     notifyFinished(id, false)
