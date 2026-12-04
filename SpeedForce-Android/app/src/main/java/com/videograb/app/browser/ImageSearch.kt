@@ -34,18 +34,32 @@ object ImageSearch {
 <body style="background:#1b1c22;color:#ddd;font:16px sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><span id="m">Searching with $engine…</span>"""
         val file = """var b=atob("$b64"),a=new Uint8Array(b.length);for(var k=0;k<b.length;k++)a[k]=b.charCodeAt(k);
 var blob=new Blob([a],{type:"image/jpeg"});"""
+        val fail = """function(e){document.getElementById("m").textContent="$engine did not answer ("+e+"). Try again or pick another engine in Settings."}"""
         if (engine == "Yandex") {
-            // Yandex answers the upload with the address of the results page; open that
+            // Yandex answers the upload with an id for the picture; its results page is opened with that id
             return head + """<script>$file
-var fd=new FormData();fd.append("upfile",blob,"blob");
-fetch("https://yandex.com/images/search?rpt=imageview&format=json&request="+encodeURIComponent('{"blocks":[{"block":"b-page_type_search-by-image__link"}]}'),{method:"POST",body:fd})
-.then(function(r){return r.json()}).then(function(j){location.href="https://yandex.com/images/search?"+j.blocks[0].params.url})
-.catch(function(e){document.getElementById("m").textContent="Yandex did not answer ("+e+"). Try again or pick another engine in Settings."});
+var fd=new FormData();fd.append("upfile",blob,"image.jpg");
+fetch("https://yandex.com/images/search?rpt=imageview&format=json&request="+encodeURIComponent('{"blocks":[{"block":"b-page_type_search-by-image__link"}]}'),{method:"POST",body:fd,credentials:"include"})
+.then(function(r){return r.text()}).then(function(t){var j;try{j=JSON.parse(t)}catch(e){j={}}
+ var p=j.blocks&&j.blocks[0]&&j.blocks[0].params;
+ if(p&&p.cbirId){location.href="https://yandex.com/images/search?rpt=imageview&cbir_id="+encodeURIComponent(p.cbirId)+(p.originalImageUrl?"&url="+encodeURIComponent(p.originalImageUrl):"");return}
+ // Yandex asks to prove you are a person: show its check; after it, pick the picture again
+ if(j.captcha&&j.captcha["captcha-page"]){location.href=j.captcha["captcha-page"];return}
+ throw new Error(t.slice(0,160))})
+.catch($fail);
 </script>"""
         }
-        val action = if (engine == "TinEye") "https://tineye.com/search" else "https://lens.google.com/v3/upload?hl=en&ep=ccm&s=&st=${System.currentTimeMillis()}"
-        val field = if (engine == "TinEye") "image" else "encoded_image"
-        return head + """<form id="f" method="POST" action="$action" enctype="multipart/form-data"><input type="file" name="$field" id="i" hidden></form>
+        if (engine == "TinEye") {
+            // TinEye answers the upload with a key; its results page is tineye.com/search/<key>
+            return head + """<script>$file
+var fd=new FormData();fd.append("image",blob,"image.jpg");
+fetch("https://tineye.com/api/v1/result_json/?sort=score&order=desc",{method:"POST",body:fd,credentials:"include"})
+.then(function(r){return r.json()}).then(function(j){location.href="https://tineye.com/search/"+j.query_hash+"?sort=score&order=desc"})
+.catch($fail);
+</script>"""
+        }
+        val action = "https://lens.google.com/v3/upload?hl=en&ep=ccm&s=&st=${System.currentTimeMillis()}"
+        return head + """<form id="f" method="POST" action="$action" enctype="multipart/form-data"><input type="file" name="encoded_image" id="i" hidden></form>
 <script>$file
 var d=new DataTransfer();d.items.add(new File([a],"image.jpg",{type:"image/jpeg"}));
 document.getElementById("i").files=d.files;document.getElementById("f").submit();

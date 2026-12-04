@@ -379,8 +379,10 @@ object DownloadManager {
                         update(id, save = true) {
                             it.copy(
                                 status = Status.QUEUED, url = pick.url, format = "bv*+ba/b", entryIndex = 1,
-                                ctx = it.ctx.copy(referer = cur.url, origin = UrlUtils.origin(cur.url)),
-                                scrapeTried = true, singleConnection = false, percent = 0f, speed = "", eta = "",
+                                // The video server checks that the request names the site's page (else 410 Gone)
+                                ctx = (PageScrape.canonical(found) ?: cur.url).let { ref -> it.ctx.copy(referer = ref, origin = UrlUtils.origin(ref)) },
+                                // pageFallbackTried: the page was refused already, so a failing link must not go back to it
+                                scrapeTried = true, pageFallbackTried = true, singleConnection = false, percent = 0f, speed = "", eta = "",
                                 error = "First try: " + Engine.shortError(e).take(160), stage = "Using the video link from the page…",
                             )
                         }
@@ -433,7 +435,8 @@ object DownloadManager {
                         val raw = Engine.shortError(e)
                         val now = if (raw.contains("Unable to download webpage") && raw.contains("403"))
                             raw + "\nThis site refuses the page for the download engine. Play the video in the browser first, then tap Download." else raw
-                        it.copy(status = Status.FAILED, error = if (first != null) "$first\nThen from the page: $now" else now, speed = "", eta = "", stage = "")
+                        val then = if (it.scrapeTried) "Then from the video link in the page" else "Then from the page"
+                        it.copy(status = Status.FAILED, error = if (first != null) "$first\n$then: $now" else now, speed = "", eta = "", stage = "")
                     }
                     notifyFinished(id, false)
                 }

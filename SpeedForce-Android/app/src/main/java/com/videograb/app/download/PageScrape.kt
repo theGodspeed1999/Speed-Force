@@ -30,7 +30,11 @@ try{for(var k in window){if(k.indexOf('flashvars')===0){var d=window[k]&&window[
  if(d)for(var i=0;i<d.length;i++){var m=d[i];if(m&&m.videoUrl&&/m3u8|\.mp4/.test(m.videoUrl))add(m.videoUrl,parseInt(m.quality)||m.height||0);}}}}catch(e){}
 try{var t=document.documentElement.outerHTML,re=/https?:[^"'\s<>]*?\.m3u8[^"'\s<>]*/g,x;
  while((x=re.exec(t))&&out.length<40){var q=/(\d{3,4})[pP]/.exec(x[0]);add(x[0],q?q[1]:0);}}catch(e){}
+try{var c=document.querySelector('link[rel=canonical]');if(out.length&&c&&/^https?:/.test(c.href))out.push([c.href,-1]);}catch(e){}
 return JSON.stringify(out);})()"""
+
+    /** The page's own address as it names it (canonical link), sent as Referer: the video server may refuse others. */
+    fun canonical(found: List<Found>): String? = found.firstOrNull { it.height < 0 }?.url
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun find(context: Context, pageUrl: String, userAgent: String?): List<Found> {
@@ -45,18 +49,25 @@ return JSON.stringify(out);})()"""
                 userAgent?.let { w.settings.userAgentString = it }
                 w.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(v: WebView?, url: String?) { finished = true }
+                    // Stay on the video page: its scripts may send the hidden browser to an ad or another page.
+                    // Server redirects (e.g. to the mobile site) are still followed.
+                    override fun shouldOverrideUrlLoading(v: WebView?, request: android.webkit.WebResourceRequest?): Boolean =
+                        request?.isRedirect != true
                 }
                 w.loadUrl(pageUrl)
             }
-            // up to about 30 s for the page, then up to 6 s more for its player scripts
-            var waited = 0
-            while (!finished && waited < 30_000) { delay(500); waited += 500 }
+            // The links are in the page as soon as its first scripts ran: look every second,
+            // for up to 40 s, and at most 8 s after the page says it finished loading.
             var found = emptyList<Found>()
-            for (i in 0 until 6) {
+            var waited = 0
+            var afterFinish = 0
+            while (waited < 40_000 && afterFinish < 8_000) {
+                delay(1000); waited += 1000
+                if (finished) afterFinish += 1000
                 found = read(view!!)
                 if (found.isNotEmpty()) break
-                delay(1000)
             }
+            Log.i(TAG, "found ${found.size} links after ${waited / 1000} s")
             return found
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -85,7 +96,8 @@ return JSON.stringify(out);})()"""
 
     /** The link for the quality asked for (e.g. "720p"), else the best one not above it, else the biggest. */
     fun choose(found: List<Found>, wantedLabel: String): Found? {
-        val playlists = found.filter { it.url.contains(".m3u8", ignoreCase = true) }.ifEmpty { found }
+        val links = found.filter { it.height >= 0 }
+        val playlists = links.filter { it.url.contains(".m3u8", ignoreCase = true) }.ifEmpty { links }
         if (playlists.isEmpty()) return null
         val wanted = Regex("(\\d{3,4})").find(wantedLabel)?.value?.toIntOrNull() ?: 720
         return playlists.filter { it.height in 1..wanted }.maxByOrNull { it.height }
