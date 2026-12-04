@@ -366,6 +366,33 @@ object DownloadManager {
                             error = "First try: " + Engine.shortError(e).take(160), stage = "Using the captured video link…",
                         )
                     }
+                } else if (!cur.scrapeTried && !cur.direct && UrlUtils.isHttp(cur.url) &&
+                    !cur.url.contains(".m3u8", ignoreCase = true) &&
+                    (err.contains("403") && err.contains("Unable to download webpage"))) {
+                    // The site shows its page to a browser but not to the download engine: read the video link from a browser
+                    update(id) { it.copy(stage = "Reading the page like a browser…") }
+                    val found = kotlinx.coroutines.runBlocking { PageScrape.find(app, cur.url, cur.ctx.userAgent) }
+                    val pick = PageScrape.choose(found, cur.formatLabel)
+                    dir.deleteRecursively()
+                    if (pick != null) {
+                        Log.w(TAG, "page refused, using a video link read from the page")
+                        update(id, save = true) {
+                            it.copy(
+                                status = Status.QUEUED, url = pick.url, format = "bv*+ba/b", entryIndex = 1,
+                                ctx = it.ctx.copy(referer = cur.url, origin = UrlUtils.origin(cur.url)),
+                                scrapeTried = true, singleConnection = false, percent = 0f, speed = "", eta = "",
+                                error = "First try: " + Engine.shortError(e).take(160), stage = "Using the video link from the page…",
+                            )
+                        }
+                    } else {
+                        update(id, save = true) {
+                            it.copy(
+                                status = Status.FAILED, scrapeTried = true, speed = "", eta = "", stage = "",
+                                error = Engine.shortError(e) + "\nThe page showed no video link either. Play the video in the browser first, then tap Download.",
+                            )
+                        }
+                        notifyFinished(id, false)
+                    }
                 } else if (canPageFallback) {
                     // Captured stream token expired (410/403/404): re-extract from the webpage.
                     // (An unusual .php address is retried below with the same, still fresh, stream address.)

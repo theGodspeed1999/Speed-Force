@@ -319,9 +319,9 @@ fun BrowserScreen(activity: MainActivity) {
                     Icons.Filled.Home, "Desktop site", { tab.setDesktopSite(!tab.desktop); showMenu = false },
                     trailing = { androidx.compose.material3.Switch(tab.desktop, { tab.setDesktopSite(it); showMenu = false }) },
                 )
-                MenuRow(Icons.Filled.Search, "Google Lens: photo or screenshot", { showMenu = false; activity.pickPhotoForSearch() },
+                MenuRow(Icons.Filled.Search, "${com.videograb.app.Prefs.pictureSearch}: photo or screenshot", { showMenu = false; activity.pickPhotoForSearch() },
                     hint = "Pick one from your phone: results open in a tab")
-                MenuRow(Icons.Filled.Search, "Google Lens: use the camera", { showMenu = false; activity.scanWithCamera() })
+                MenuRow(Icons.Filled.Search, "${com.videograb.app.Prefs.pictureSearch}: use the camera", { showMenu = false; activity.scanWithCamera() })
                 MenuRow(Icons.Filled.Search, "Find videos on this page", { showMenu = false; activity.openPickerForCurrentPage() })
                 MenuRow(Icons.Filled.Info, "Why won't this site load?", {
                     showMenu = false

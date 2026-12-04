@@ -38,6 +38,8 @@ data class DownloadItem(
     /** A captured video link to use when the page itself is refused (kept in memory only). */
     val altUrl: String = "",
     val altCtx: RequestContext? = null,
+    /** The page was already read through a hidden browser once (not kept after a restart). */
+    val scrapeTried: Boolean = false,
 ) {
     val isActive get() = status == Status.QUEUED || status == Status.RUNNING
     val recoverUrl: String get() = pageUrl.takeIf { UrlUtils.isHttp(it) } ?: ctx.referer?.takeIf { UrlUtils.isHttp(it) } ?: url
