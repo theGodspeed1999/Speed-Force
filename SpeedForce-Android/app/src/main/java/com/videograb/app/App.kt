@@ -20,18 +20,10 @@ class App : Application() {
         AdFilter.init(this) // small lists; loaded before any page opens
         // Learn the web engine's language header a moment after start, so yt-dlp can copy it
         android.os.Handler(mainLooper).postDelayed({ com.videograb.app.browser.BrowserHeaders.init(this) }, 2000)
-        // Unpacking Python + yt-dlp + ffmpeg takes a few seconds on first launch
-        thread(name = "engine-init") {
-            Engine.init(this)
-            // Keep yt-dlp fresh automatically (sites change often); at most every 3 days
-            if (System.currentTimeMillis() - Prefs.lastEngineUpdate > 3L * 24 * 3600 * 1000) {
-                val result = kotlinx.coroutines.runBlocking { Engine.update(this@App) }
-                android.util.Log.i("Engine", "auto-update: $result")
-                if (!result.startsWith("Update failed") && !result.startsWith("Engine not ready")) {
-                    Prefs.lastEngineUpdate = System.currentTimeMillis()
-                }
-            }
-        }
+        // Defer Python + yt-dlp + ffmpeg unpacking slightly so initial UI & page render stay instant;
+        // any download or media probe before then wakes Engine.ensureStarted() immediately.
+        Engine.prepare(this)
+        android.os.Handler(mainLooper).postDelayed({ Engine.ensureStarted(this) }, 4000)
     }
 
     private fun createChannels() {

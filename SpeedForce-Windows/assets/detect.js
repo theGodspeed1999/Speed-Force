@@ -181,6 +181,7 @@
       }
     } catch (e) {}
   }
+  var skipDirty = true, hadAdPlayer = false;
   function skipAds(adFrame) {
     if (CFG.mode === 'OFF') return;
     var vids = document.getElementsByTagName('video'), any = false;
@@ -193,12 +194,15 @@
         v.__vgSped = null;
       }
     }
-    if (any || document.querySelector(AD_PLAYER)) pressSkip();
+    var adEl = (any || skipDirty || hadAdPlayer) ? document.querySelector(AD_PLAYER) : null;
+    hadAdPlayer = !!adEl;
+    skipDirty = false;
+    if (any || adEl) pressSkip();
   }
 
   // Inside an ad's own frame: only speed its video ads through (no buttons, no reports)
   if (CFG.mode !== 'OFF' && isAdHost(location.hostname)) {
-    setInterval(function () { skipAds(true); }, 400);
+    setInterval(function () { if (!document.hidden) skipAds(true); }, 400);
     return;
   }
 
@@ -391,12 +395,13 @@
       return false;
     };
     var shown = function (el) { return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length); };
-    var rejected = false, tries = 0;
+    var rejected = false, tries = 0, bannerDirty = true;
     var rejectBanner = function () {
-      if (rejected || !document.body) return;
+      if (rejected || document.hidden || !document.body) return;
       var b = null, known = document.querySelectorAll(REJECT_IDS);
       for (var i = 0; i < known.length && !b; i++) if (shown(known[i])) b = known[i];
-      if (!b) {
+      if (!b && (bannerDirty || tries < 2)) {
+        bannerDirty = false;
         var all = document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],a');
         for (var j = 0; j < all.length && j < 1500; j++) {
           var el = all[j];
@@ -409,9 +414,10 @@
       if (b) { rejected = true; try { b.click(); } catch (e) {} }
     };
     var bannerTimer = setInterval(function () {
+      if (document.hidden) return;
       rejectBanner();
-      if (rejected || ++tries > 25) clearInterval(bannerTimer);
-    }, 800);
+      if (rejected || ++tries > 15) clearInterval(bannerTimer);
+    }, 1200);
   }
 
   // --- ad hiding ---
@@ -1047,11 +1053,12 @@
     return b;
   }
 
-  var lastScroll = 0;
+  var lastScroll = 0, scanDirty = true;
   function scan() {
     if (document.hidden) return;
     // A full look costs time: while you scroll it waits, so scrolling stays smooth
     if (Date.now() - lastScroll < 500) { schedule(); return; }
+    scanDirty = false;
     scanAds();
     deepScan(false);
     var vids = document.getElementsByTagName('video');
@@ -1124,6 +1131,9 @@
   var pending = false;
   function schedule() {
     domChanged = true;
+    scanDirty = true;
+    skipDirty = true;
+    if (typeof bannerDirty !== 'undefined') bannerDirty = true;
     if (pending) return;
     pending = true;
     setTimeout(function () { pending = false; scan(); }, 600);
@@ -1172,9 +1182,16 @@
     } catch (e) {}
     window.addEventListener('scroll', function () { lastScroll = Date.now(); place(); }, { capture: true, passive: true });
     window.addEventListener('resize', place);
-    setInterval(scan, 1500);
+    window.addEventListener('hashchange', function () { scanDirty = true; skipDirty = true; });
+    document.addEventListener('visibilitychange', function () { if (!document.hidden && scanDirty) scan(); });
+    // MutationObserver triggers schedule() on changes; slow backup only catches dynamic non-DOM changes
+    setInterval(function () {
+      if (!document.hidden && (scanDirty || document.getElementsByTagName('video').length !== tracked.length)) scan();
+    }, 4000);
     setInterval(function () { if (!document.hidden && tracked.length) place(); }, 600);  // keeps the button in step with playback, and removes it after the hold time
-    setInterval(function () { if (!document.hidden) skipAds(false); }, 400);
+    setInterval(function () {
+      if (!document.hidden && (tracked.length || skipDirty || hadAdPlayer || document.getElementsByTagName('video').length)) skipAds(false);
+    }, 400);
   }
 
   if (document.documentElement) start();

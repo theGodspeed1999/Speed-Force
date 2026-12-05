@@ -27,6 +27,7 @@ object AdFilter {
 
     /** Filled on a background thread at start; requests made before that use the two small lists. */
     @Volatile private var engine: FilterEngine? = null
+    @Volatile private var adHostsJson: String = "[]"
 
     /** The same lists uBlock Origin and Brave use. Only rules (data), never code. */
     private val LISTS = linkedMapOf(
@@ -44,9 +45,13 @@ object AdFilter {
         val app = context.applicationContext
         thread(name = "ad-lists", priority = Thread.MIN_PRIORITY) {
             adHosts = load(app, "adhosts.txt")
+            adHostsJson = JSONArray().apply { adHosts.forEach { put(it) } }.toString()
             trackerHosts = load(app, "trackers.txt")
             engine = buildEngine(app)
-            if (System.currentTimeMillis() - Prefs.filtersUpdated > UPDATE_EVERY_MS && updateLists(app)) engine = buildEngine(app)
+            if (System.currentTimeMillis() - Prefs.filtersUpdated > UPDATE_EVERY_MS) {
+                try { Thread.sleep(8_000) } catch (_: InterruptedException) {}
+                if (updateLists(app)) engine = buildEngine(app)
+            }
         }
     }
 
@@ -60,6 +65,7 @@ object AdFilter {
             val stream = if (fresh.exists()) fresh.inputStream() else context.assets.open("filters/$name.txt")
             stream.bufferedReader().useLines { lines -> e.add(lines.asIterable()) }
         }
+        e.trimToSize()
         android.util.Log.i("AdFilter", "${e.ruleCount} rules ready in ${System.currentTimeMillis() - started} ms")
         e
     } catch (t: Throwable) {
@@ -129,11 +135,9 @@ object AdFilter {
 
     /** Settings handed to the in-page script (detect.js). */
     fun jsConfig(): String {
-        val arr = JSONArray()
-        if (mode != AdMode.OFF) adHosts.forEach { arr.put(it) }
-        val off = JSONArray()
-        com.videograb.app.Prefs.shieldsDownHosts().forEach { off.put(it) }
-        return "window.__vgCfg={mode:'${mode.name}',ads:$arr,wake:'$wakeKey',off:$off,reject:${com.videograb.app.Prefs.rejectCookies},multi:${com.videograb.app.Prefs.multiMode}};\n"
+        val ads = if (mode != AdMode.OFF) adHostsJson else "[]"
+        val off = JSONArray().apply { com.videograb.app.Prefs.shieldsDownHosts().forEach { put(it) } }
+        return "window.__vgCfg={mode:'${mode.name}',ads:$ads,wake:'$wakeKey',off:$off,reject:${com.videograb.app.Prefs.rejectCookies},multi:${com.videograb.app.Prefs.multiMode}};\n"
     }
 
     /** Secret for the app's "start the player" message, so a page can't send it to its frames. */

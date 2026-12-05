@@ -46,11 +46,38 @@ data class RequestContext(
 object Engine {
     private const val TAG = "Engine"
     private val ready = CompletableDeferred<Boolean>()
+    private val started = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var appCtx: Context? = null
     @Volatile var initError: String? = null
         private set
 
+    fun prepare(context: Context) {
+        appCtx = context.applicationContext
+    }
+
+    /** Starts engine initialization on a background thread at most once (no-op if already started). */
+    fun ensureStarted(context: Context? = appCtx) {
+        val ctx = context?.applicationContext ?: return
+        appCtx = ctx
+        if (!started.compareAndSet(false, true)) return
+        kotlin.concurrent.thread(name = "engine-init", priority = Thread.MIN_PRIORITY) {
+            init(ctx)
+            if (System.currentTimeMillis() - com.videograb.app.Prefs.lastEngineUpdate > 3L * 24 * 3600 * 1000) {
+                try { Thread.sleep(10_000) } catch (_: InterruptedException) {}
+                val result = kotlinx.coroutines.runBlocking { update(ctx) }
+                Log.i(TAG, "auto-update: $result")
+                if (!result.startsWith("Update failed") && !result.startsWith("Engine not ready")) {
+                    com.videograb.app.Prefs.lastEngineUpdate = System.currentTimeMillis()
+                }
+            }
+        }
+    }
+
     /** Unpacks Python/yt-dlp/ffmpeg on first run (takes a few seconds). Call from a background thread. */
     fun init(context: Context) {
+        appCtx = context.applicationContext
+        started.set(true)
+        if (ready.isCompleted) return
         try {
             YoutubeDL.getInstance().init(context)
             FFmpeg.getInstance().init(context)
@@ -63,7 +90,10 @@ object Engine {
         }
     }
 
-    suspend fun awaitReady(): Boolean = ready.await()
+    suspend fun awaitReady(): Boolean {
+        ensureStarted()
+        return ready.await()
+    }
 
     @Volatile private var ua: String? = null
     fun defaultUserAgent(context: Context): String =

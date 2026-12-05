@@ -20,9 +20,17 @@ class FilterEngine {
         val notDomains: Array<String>?,
         val matchCase: Boolean,
     ) {
-        val compiled: Regex? by lazy {
-            regex?.let { runCatching { Regex(it, if (matchCase) emptySet() else setOf(RegexOption.IGNORE_CASE)) }.getOrNull() }
-        }
+        @Volatile private var compiledRegex: Regex? = null
+        fun compiled(): Regex? = compiledRegex ?: regex?.let {
+            runCatching { Regex(it, if (matchCase) emptySet() else setOf(RegexOption.IGNORE_CASE)) }.getOrNull()
+        }?.also { compiledRegex = it }
+
+        fun sameAs(o: Rule): Boolean =
+            hostAnchor == o.hostAnchor && leftAnchor == o.leftAnchor && rightAnchor == o.rightAnchor &&
+                types == o.types && party == o.party && matchCase == o.matchCase &&
+                regex == o.regex && pattern.contentEquals(o.pattern) &&
+                ((domains == null && o.domains == null) || (domains != null && o.domains != null && domains.contentEquals(o.domains))) &&
+                ((notDomains == null && o.notDomains == null) || (notDomains != null && o.notDomains != null && notDomains.contentEquals(o.notDomains)))
     }
 
     private class Index {
@@ -30,11 +38,16 @@ class FilterEngine {
         val byToken = HashMap<Int, ArrayList<Rule>>()
         val noToken = ArrayList<Rule>()
         fun isEmpty() = hosts.isEmpty() && byToken.isEmpty() && noToken.isEmpty()
+        fun trim() {
+            noToken.trimToSize()
+            for (list in byToken.values) list.trimToSize()
+        }
     }
 
     private val block = Index()
     private val allow = Index()
     private val important = Index()
+    private val cancelled = HashSet<String>()
 
     private val genericAlways = LinkedHashSet<String>()                // selectors with no leading class or id
     private val genericByToken = HashMap<String, ArrayList<String>>()  // ".name" / "#name" -> selectors using it first
@@ -45,23 +58,38 @@ class FilterEngine {
     var ruleCount = 0
         private set
 
-    /** Add one whole list. Lines that use features we don't support are skipped safely. */
+    /** Add one whole list in a single pass. Lines that use features we don't support are skipped safely. */
     fun add(lines: Iterable<String>) {
-        val cancelled = HashSet<String>()
-        for (l in lines) {
-            val i = l.indexOf("badfilter")
-            if (i > 0 && !l.startsWith("!")) cancelled.add(l.trim().replace(Regex(",?badfilter"), "").removeSuffix("$"))
-        }
         for (raw in lines) {
             val l = raw.trim()
-            if (l.isEmpty() || l[0] == '!' || l[0] == '[' || l in cancelled || l.contains("badfilter")) continue
-            if (!addCosmetic(l)) addNetwork(l)
+            if (l.isEmpty() || l[0] == '!' || l[0] == '[') continue
+            if (l.contains("badfilter")) {
+                val base = l.replace(badfilterOpt, "").removeSuffix("$")
+                if (base.isNotEmpty() && cancelled.add(base)) cancelNetwork(base)
+                continue
+            }
+            if (l in cancelled) continue
+            if (!addCosmetic(l)) addNetwork(l, remove = false)
         }
+    }
+
+    /** Reclaim slack capacity after all filter lists have been loaded. */
+    fun trimToSize() {
+        cancelled.clear()
+        block.trim()
+        allow.trim()
+        important.trim()
+        for (list in genericByToken.values) list.trimToSize()
+        for (list in specific.values) list.trimToSize()
+    }
+
+    private fun cancelNetwork(base: String) {
+        addNetwork(base, remove = true)
     }
 
     // ---- network rules ----
 
-    private fun addNetwork(line: String) {
+    private fun addNetwork(line: String, remove: Boolean) {
         var l = line
         val exception = l.startsWith("@@")
         if (exception) l = l.substring(2)
@@ -132,8 +160,12 @@ class FilterEngine {
         val index = if (exception) allow else if (isImportant) important else block
         if (isRegex && l.endsWith("/") && l.length > 2) {
             val rule = Rule(emptyArray(), false, false, false, l.substring(1, l.length - 1), types, party, domains, notDomains, matchCase)
-            index.noToken.add(rule)
-            ruleCount++
+            if (remove) {
+                if (index.noToken.removeAll { it.sameAs(rule) }) ruleCount--
+            } else {
+                index.noToken.add(rule)
+                ruleCount++
+            }
             return
         }
 
@@ -147,32 +179,47 @@ class FilterEngine {
         // ||example.com^ with no conditions: a plain set lookup
         if (hostAnchor && types == ALL_SUB && party == 0 && domains == null && notDomains == null && !rightAnchor &&
             body.endsWith("^") && plainHost.matches(body.dropLast(1))) {
-            index.hosts.add(body.dropLast(1))
-            ruleCount++
+            val host = body.dropLast(1)
+            if (remove) {
+                if (index.hosts.remove(host)) ruleCount--
+            } else {
+                index.hosts.add(host)
+                ruleCount++
+            }
             return
         }
         val rule = Rule(body.split('*').filter { it.isNotEmpty() }.toTypedArray(), hostAnchor, leftAnchor, rightAnchor, null, types, party, domains, notDomains, matchCase)
-        val token = bestToken(body, hostAnchor || leftAnchor, rightAnchor, index)
+        if (remove) {
+            var gone = index.noToken.removeAll { it.sameAs(rule) }
+            val tok = findBestToken(body, hostAnchor || leftAnchor, rightAnchor, index)
+            if (tok != 0) {
+                index.byToken[tok]?.let { if (it.removeAll { r -> r.sameAs(rule) }) gone = true }
+            }
+            if (!gone) {
+                for (list in index.byToken.values) if (list.removeAll { it.sameAs(rule) }) gone = true
+            }
+            if (gone) ruleCount--
+            return
+        }
+        val token = findBestToken(body, hostAnchor || leftAnchor, rightAnchor, index)
         if (token == 0) index.noToken.add(rule) else index.byToken.getOrPut(token) { ArrayList(2) }.add(rule)
         ruleCount++
     }
 
     /** The rarest whole word of the pattern, so a request only has to check a few rules. */
-    private fun bestToken(body: String, anchoredStart: Boolean, anchoredEnd: Boolean, index: Index): Int {
+    private fun findBestToken(body: String, anchoredStart: Boolean, anchoredEnd: Boolean, index: Index): Int {
         var best = 0
         var bestSize = Int.MAX_VALUE
         var i = 0
-        val b = body.lowercase()
-        while (i < b.length) {
-            if (!isTokenChar(b[i])) { i++; continue }
+        while (i < body.length) {
+            if (!isTokenChar(body[i])) { i++; continue }
             val start = i
-            while (i < b.length && isTokenChar(b[i])) i++
-            val whole = (start > 0 && b[start - 1] != '*' || start == 0 && anchoredStart) &&
-                (i < b.length && b[i] != '*' || i == b.length && anchoredEnd)
+            while (i < body.length && isTokenChar(body[i])) i++
+            val whole = (start > 0 && body[start - 1] != '*' || start == 0 && anchoredStart) &&
+                (i < body.length && body[i] != '*' || i == body.length && anchoredEnd)
             if (!whole || i - start < 3) continue
-            val word = b.substring(start, i)
-            if (word in commonWords) continue
-            val hash = word.hashCode()
+            val hash = lowerHash(body, start, i)
+            if (hash in commonWordHashes && isCommonWord(body, start, i)) continue
             val size = index.byToken[hash]?.size ?: 0
             if (size < bestSize) { best = hash; bestSize = size }
         }
@@ -181,26 +228,28 @@ class FilterEngine {
 
     /** Does a rule stop this request? [page] is the address of the page or frame asking for it. */
     fun blocks(url: String, page: String?, type: Int): Boolean {
-        val lower = url.lowercase()
         val host = UrlUtils.host(url) ?: return false
         val pageHost = page?.let { UrlUtils.host(it) }
         val third = if (pageHost == null) null else UrlUtils.siteOf(host) != UrlUtils.siteOf(pageHost)
-        val tokens = tokensOf(lower)
-        if (matches(important, url, lower, host, pageHost, third, type, tokens)) return true
+        val tokens = tokensOf(url)
+        var lower: String? = null
+        fun low(): String = lower ?: url.lowercase().also { lower = it }
+        if (matches(important, url, ::low, host, pageHost, third, type, tokens)) return true
         // Pages the lists fully switch off (their rules would break the site)
         if (page != null && !allow.isEmpty() && pageExempt(page, pageHost)) return false
-        if (!matches(block, url, lower, host, pageHost, third, type, tokens)) return false
-        return !matches(allow, url, lower, host, pageHost, third, type, tokens)
+        if (!matches(block, url, ::low, host, pageHost, third, type, tokens)) return false
+        return !matches(allow, url, ::low, host, pageHost, third, type, tokens)
     }
 
     private fun pageExempt(page: String, pageHost: String?): Boolean {
-        val lower = page.lowercase()
-        return matchesTyped(allow, page, lower, pageHost ?: return false, null, null, DOCUMENT, tokensOf(lower))
+        if (pageHost == null) return false
+        var lower: String? = null
+        return matchesTyped(allow, page, { lower ?: page.lowercase().also { lower = it } }, pageHost, null, null, DOCUMENT, tokensOf(page))
     }
 
-    private fun matches(idx: Index, url: String, lower: String, host: String, pageHost: String?, third: Boolean?, type: Int, tokens: IntArray): Boolean {
+    private inline fun matches(idx: Index, url: String, low: () -> String, host: String, pageHost: String?, third: Boolean?, type: Int, tokens: IntArray): Boolean {
         if (type and ALL_SUB != 0 && hostInSet(idx.hosts, host)) return true
-        return matchesTyped(idx, url, lower, host, pageHost, third, type, tokens)
+        return matchesTyped(idx, url, low, host, pageHost, third, type, tokens)
     }
 
     private fun hostInSet(set: Set<String>, host: String): Boolean {
@@ -214,23 +263,23 @@ class FilterEngine {
         }
     }
 
-    private fun matchesTyped(idx: Index, url: String, lower: String, host: String, pageHost: String?, third: Boolean?, type: Int, tokens: IntArray): Boolean {
+    private inline fun matchesTyped(idx: Index, url: String, low: () -> String, host: String, pageHost: String?, third: Boolean?, type: Int, tokens: IntArray): Boolean {
         for (t in tokens) {
             val list = idx.byToken[t] ?: continue
-            for (r in list) if (ruleHits(r, url, lower, pageHost, third, type)) return true
+            for (r in list) if (ruleHits(r, url, low, pageHost, third, type)) return true
         }
-        for (r in idx.noToken) if (ruleHits(r, url, lower, pageHost, third, type)) return true
+        for (r in idx.noToken) if (ruleHits(r, url, low, pageHost, third, type)) return true
         return false
     }
 
-    private fun ruleHits(r: Rule, url: String, lower: String, pageHost: String?, third: Boolean?, type: Int): Boolean {
+    private inline fun ruleHits(r: Rule, url: String, low: () -> String, pageHost: String?, third: Boolean?, type: Int): Boolean {
         if (r.types and type == 0) return false
         if (r.party == 1 && third == false) return false
         if (r.party == 2 && third == true) return false
         r.domains?.let { d -> if (pageHost == null || d.none { siteMatches(pageHost, it) }) return false }
         r.notDomains?.let { d -> if (pageHost != null && d.any { siteMatches(pageHost, it) }) return false }
-        r.regex?.let { return r.compiled?.containsMatchIn(url) == true }
-        return patternHits(r, if (r.matchCase) url else lower)
+        r.regex?.let { return r.compiled()?.containsMatchIn(url) == true }
+        return patternHits(r, if (r.matchCase) url else low())
     }
 
     private fun patternHits(r: Rule, u: String): Boolean {
@@ -286,15 +335,49 @@ class FilterEngine {
     }
 
     private fun tokensOf(u: String): IntArray {
-        val out = ArrayList<Int>(24)
+        var buf = IntArray(32)
+        var n = 0
         var i = 0
         while (i < u.length) {
             if (!isTokenChar(u[i])) { i++; continue }
             val s = i
             while (i < u.length && isTokenChar(u[i])) i++
-            if (i - s >= 3) out.add(u.substring(s, i).hashCode())
+            if (i - s >= 3) {
+                val hash = lowerHash(u, s, i)
+                var dup = false
+                for (j in 0 until n) if (buf[j] == hash) { dup = true; break }
+                if (!dup) {
+                    if (n == buf.size) buf = buf.copyOf(buf.size * 2)
+                    buf[n++] = hash
+                }
+            }
         }
-        return out.distinct().toIntArray()
+        return if (n == buf.size) buf else buf.copyOf(n)
+    }
+
+    private fun lowerHash(s: CharSequence, start: Int, end: Int): Int {
+        var h = 0
+        for (k in start until end) {
+            val ch = s[k]
+            val lc = if (ch in 'A'..'Z') ch.code + 32 else ch.code
+            h = 31 * h + lc
+        }
+        return h
+    }
+
+    private fun isCommonWord(s: CharSequence, start: Int, end: Int): Boolean {
+        val len = end - start
+        for (w in commonWords) {
+            if (w.length != len) continue
+            var eq = true
+            for (k in 0 until len) {
+                val c = s[start + k]
+                val lc = if (c in 'A'..'Z') (c.code + 32).toChar() else c
+                if (lc != w[k]) { eq = false; break }
+            }
+            if (eq) return true
+        }
+        return false
     }
 
     // ---- element hiding ("cosmetic") rules ----
@@ -330,10 +413,11 @@ class FilterEngine {
     /** Selectors to hide on [host], given the class names and ids the page uses. */
     fun selectorsFor(host: String, page: String, classes: Collection<String>, ids: Collection<String>, includeBase: Boolean): List<String> {
         val h = host.lowercase().removePrefix("www.")
-        val lower = page.lowercase()
-        val tokens = tokensOf(lower)
-        if (matchesTyped(allow, page, lower, h, null, null, ELEMHIDE, tokens)) return emptyList()
-        val noGeneric = matchesTyped(allow, page, lower, h, null, null, GENERICHIDE, tokens)
+        val tokens = tokensOf(host + "/" + page)
+        var lower: String? = null
+        fun low(): String = lower ?: page.lowercase().also { lower = it }
+        if (matchesTyped(allow, page, ::low, h, null, null, ELEMHIDE, tokens)) return emptyList()
+        val noGeneric = matchesTyped(allow, page, ::low, h, null, null, GENERICHIDE, tokens)
         val skip = HashSet<String>()
         val out = LinkedHashSet<String>()
         forEachSiteKey(h) { key ->
@@ -394,8 +478,10 @@ class FilterEngine {
         private const val GENERICHIDE = 2048
 
         private val plainHost = Regex("""^[a-z0-9.-]+$""")
+        private val badfilterOpt = Regex(""",?badfilter""")
         private val hostEnders = charArrayOf('/', '?', '#', ':')
-        private val commonWords = setOf("http", "https", "www", "com", "net", "org", "html", "php", "png", "jpg", "gif")
+        private val commonWords = arrayOf("http", "https", "www", "com", "net", "org", "html", "php", "png", "jpg", "gif")
+        private val commonWordHashes = commonWords.map { it.hashCode() }.toIntArray()
         private val leadingToken = Regex("""^[.#][\w-]+""")
         private val procedural = Regex(""":(has-text|contains|upward|xpath|matches-|min-text|nth-ancestor|others|remove|style|watch-attr|-abp-|if)|\+js\(""")
 

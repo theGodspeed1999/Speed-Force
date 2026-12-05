@@ -52,7 +52,12 @@ android {
         release {
             // -PsfTest: test builds let the test tools read pages; normal builds do not
             isDebuggable = providers.gradleProperty("sfTest").isPresent
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.getByName("videograb")
         }
     }

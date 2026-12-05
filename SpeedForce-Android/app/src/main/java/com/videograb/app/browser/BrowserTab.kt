@@ -93,17 +93,30 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
     /** Takes a small picture of what the page shows now (for the tab grid). */
     fun capture() {
         try {
-            if (isStart || webView.width < 50 || webView.height < 50 || webView.parent == null) return
-            val scale = 360f / webView.width
-            val bmp = android.graphics.Bitmap.createBitmap(360, (webView.height * scale).toInt().coerceAtLeast(1), android.graphics.Bitmap.Config.RGB_565)
+            val wv = _webView ?: return
+            if (isStart || wv.width < 50 || wv.height < 50 || wv.parent == null) return
+            val scale = 360f / wv.width
+            val bmp = android.graphics.Bitmap.createBitmap(360, (wv.height * scale).toInt().coerceAtLeast(1), android.graphics.Bitmap.Config.RGB_565)
             val canvas = android.graphics.Canvas(bmp)
             canvas.scale(scale, scale)
-            webView.draw(canvas)
+            wv.draw(canvas)
             thumb = bmp.asImageBitmap()
-            saveThumb(bmp)
+            val snapshotUrl = url
+            listWork.execute { saveThumb(bmp, snapshotUrl) }
         } catch (e: Throwable) {
             Log.w("BrowserTab", "capture failed: $e")
         }
+    }
+
+    fun ensureThumb() {
+        if (thumb == null && !isStart) {
+            val target = pendingUrl ?: url
+            if (target.isNotBlank()) listWork.execute { loadThumb(target) }
+        }
+    }
+
+    fun dropThumb() {
+        thumb = null
     }
 
     // Tab pictures are kept on disk per page address, so tabs restored after a restart show the page, not only its name.
@@ -112,12 +125,17 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         return java.io.File(context.cacheDir, "tabthumbs/" + Integer.toHexString(address.hashCode()) + ".jpg")
     }
 
-    private fun saveThumb(bmp: android.graphics.Bitmap) {
+    private fun saveThumb(bmp: android.graphics.Bitmap, address: String) {
         try {
             if (com.videograb.app.Prefs.privateMode) return
-            val f = thumbFile(url) ?: return
-            f.parentFile?.mkdirs()
+            val f = thumbFile(address) ?: return
+            val dir = f.parentFile?.apply { mkdirs() }
             f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, it) }
+            // Keep cached thumbnails bounded so disk usage doesn't grow indefinitely
+            val files = dir?.listFiles()
+            if (files != null && files.size > 48) {
+                files.sortedBy { it.lastModified() }.take(files.size - 40).forEach { it.delete() }
+            }
         } catch (e: Throwable) {
             Log.w("BrowserTab", "thumb save failed: $e")
         }
@@ -127,7 +145,8 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         try {
             if (com.videograb.app.Prefs.privateMode) return
             val f = thumbFile(address)?.takeIf { it.exists() } ?: return
-            android.graphics.BitmapFactory.decodeFile(f.path)?.let { thumb = it.asImageBitmap() }
+            val decoded = android.graphics.BitmapFactory.decodeFile(f.path)?.asImageBitmap() ?: return
+            main.post { if (thumb == null) thumb = decoded }
         } catch (e: Throwable) {
             Log.w("BrowserTab", "thumb load failed: $e")
         }
@@ -158,14 +177,18 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
     /** Hosts we switched from http to https, so we can offer a fallback if https fails. */
     private val upgradedHosts = ConcurrentHashMap.newKeySet<String>()
 
-    val webView: WebView = WebView(context)
+    private var _webView: WebView? = null
+    val hasWebView: Boolean get() = _webView != null
+    val webView: WebView
+        get() = _webView ?: createWebView().also { _webView = it }
 
-    init {
+    private fun createWebView(): WebView {
+        val wv = WebView(context)
         // Fill the screen: without this the WebView is in "grow with content" mode, where the CSS
         // screen-height units (100vh, 100dvh) are 0 and age checks / dialogs sized with them collapse.
-        webView.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        WebSecurity.harden(webView)
-        val s = webView.settings
+        wv.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        WebSecurity.harden(wv)
+        val s = wv.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.mediaPlaybackRequiresUserGesture = false
@@ -177,44 +200,56 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         // Hide mode: even tap-less popups "open" (into the billboard) so sites can't detect blocking.
         // Other modes: window.open() without a tap is refused outright.
         s.javaScriptCanOpenWindowsAutomatically = AdFilter.mode == AdMode.HIDE
+        if (desktop) {
+            val def = android.webkit.WebSettings.getDefaultUserAgent(context)
+            val chrome = Regex("Chrome/[\\d.]+").find(def)?.value ?: "Chrome/120.0.0.0"
+            s.userAgentString = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) $chrome Safari/537.36"
+        }
 
         // Page → app messages. The modern channel tells us WHICH site sent each message,
         // so ad frames can't trigger anything; old WebViews fall back to the classic bridge.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(webView, "VideoGrabBridge", setOf("*")) { _, message, origin, isMainFrame, reply ->
+            WebViewCompat.addWebMessageListener(wv, "VideoGrabBridge", setOf("*")) { _, message, origin, isMainFrame, reply ->
                 handleMessage(message.data ?: return@addWebMessageListener, origin.toString(), isMainFrame, reply)
             }
         } else {
-            webView.addJavascriptInterface(LegacyBridge(), "VideoGrabNative")
+            wv.addJavascriptInterface(LegacyBridge(), "VideoGrabNative")
         }
-        installScript()
+        installScriptOn(wv)
 
-        webView.webViewClient = Client()
-        webView.webChromeClient = Chrome()
+        wv.webViewClient = Client()
+        wv.webChromeClient = Chrome()
         // A file only downloads after you tapped something: pages that start downloads by themselves (ads, scams) are refused
-        webView.setOnTouchListener { _, ev -> if (ev.action == android.view.MotionEvent.ACTION_DOWN) lastTouchAt = System.currentTimeMillis(); false }
-        webView.setDownloadListener { dlUrl, _, _, mime, _ ->
+        wv.setOnTouchListener { _, ev -> if (ev.action == android.view.MotionEvent.ACTION_DOWN) lastTouchAt = System.currentTimeMillis(); false }
+        wv.setDownloadListener { dlUrl, _, _, mime, _ ->
             if (System.currentTimeMillis() - lastTouchAt < 8000) listener.onFileDownload(this, dlUrl, mime)
             else main.post { android.widget.Toast.makeText(context, "Refused a download the page started by itself", android.widget.Toast.LENGTH_LONG).show() }
         }
+        return wv
     }
 
     /** (Re)install detect.js with the current ad settings; call after settings change. */
     fun installScript() {
+        val wv = _webView ?: return
+        installScriptOn(wv)
+    }
+
+    private fun installScriptOn(wv: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         scriptHandler?.remove()
         // Runs in the main page AND every iframe, before the page's own scripts
         val script = if (awake) awakeScript(context) + "\n" + fullScript(context) else fullScript(context)
-        scriptHandler = WebViewCompat.addDocumentStartJavaScript(webView, script, setOf("*"))
+        scriptHandler = WebViewCompat.addDocumentStartJavaScript(wv, script, setOf("*"))
     }
 
     fun applySettings() {
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, Prefs.thirdPartyCookies)
+        val wv = _webView ?: return
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, Prefs.thirdPartyCookies)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-            androidx.webkit.WebSettingsCompat.setAlgorithmicDarkeningAllowed(webView.settings, Prefs.darkPages)
+            androidx.webkit.WebSettingsCompat.setAlgorithmicDarkeningAllowed(wv.settings, Prefs.darkPages)
         }
-        webView.settings.javaScriptCanOpenWindowsAutomatically = AdFilter.mode == AdMode.HIDE
-        installScript()
+        wv.settings.javaScriptCanOpenWindowsAutomatically = AdFilter.mode == AdMode.HIDE
+        installScriptOn(wv)
     }
 
     /** Clean up a link before opening: drop tracking codes, prefer https. */
@@ -275,12 +310,11 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
 
     /** A sleeping copy of this tab: same address and history, no live page (which is what costs memory). */
     fun sleepInto(copy: BrowserTab) {
-        val state = android.os.Bundle()
-        webView.saveState(state)
+        val wv = _webView
+        val state = if (wv != null) android.os.Bundle().also { wv.saveState(it) } else null
         copy.loadLater(pendingUrl ?: url)
         copy.asleep = state
         copy.title = title
-        copy.thumb = thumb
         copy.lastUsedAt = lastUsedAt
         copy.openerId = openerId
         copy.visited.addAll(visited)
@@ -291,7 +325,6 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
         pendingUrl = target
         url = target
         title = UrlUtils.host(target) ?: target
-        if (thumb == null) loadThumb(target)
     }
 
     fun loadPending() {
@@ -346,8 +379,9 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
     }
 
     private fun updateNav() {
-        canGoBack = if (isStart) !webView.url.isNullOrBlank() && webView.url != "about:blank" else webView.canGoBack()
-        canGoForward = webView.canGoForward()
+        val wv = _webView
+        canGoBack = if (isStart) wv != null && !wv.url.isNullOrBlank() && wv.url != "about:blank" else wv?.canGoBack() == true
+        canGoForward = wv?.canGoForward() == true
     }
 
     /** Messages from detect.js. Runs on the main thread. */
@@ -801,18 +835,26 @@ class BrowserTab(val id: Int, private val context: Context, private val listener
 
     /** A tab you aren't looking at must not keep playing big videos: they use up the phone's memory. */
     fun pause() {
+        val wv = _webView ?: return
         if (awake && Prefs.multiMode) return // its countdown has to keep running
-        webView.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
-        webView.onPause()
+        wv.evaluateJavascript("document.querySelectorAll('video').forEach(function(v){v.pause()})", null)
+        wv.onPause()
     }
 
-    fun resume() = webView.onResume()
+    fun resume() {
+        _webView?.onResume()
+    }
 
     fun destroy() {
+        main.removeCallbacksAndMessages(null)
+        asleep = null
+        thumb = null
+        val wv = _webView ?: return
+        _webView = null
         try {
-            (webView.parent as? android.view.ViewGroup)?.removeView(webView)
-            webView.stopLoading()
-            webView.destroy()
+            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+            wv.stopLoading()
+            wv.destroy()
         } catch (_: Exception) {}
     }
 

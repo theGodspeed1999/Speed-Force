@@ -9,7 +9,7 @@ import androidx.compose.runtime.setValue
 /** Simple list of browser tabs. */
 class TabManager(private val context: Context, private val listener: TabListener) {
     companion object {
-        private const val LIVE_BACKGROUND_TABS = 8
+        private const val LIVE_BACKGROUND_TABS = 3
         const val INACTIVE_MS = 30L * 24 * 3600 * 1000
         fun isInactive(lastUsedAt: Long, now: Long = System.currentTimeMillis()): Boolean = now - lastUsedAt >= INACTIVE_MS
     }
@@ -71,14 +71,25 @@ class TabManager(private val context: Context, private val listener: TabListener
     }
 
     /** Only the most recently used background tabs keep their page loaded; dozens of live pages choke a phone. */
-    private fun sleepOld() {
-        val live = tabs.filter { it !== current && it.pendingUrl == null && !it.awake && it.url.startsWith("http") && !it.url.startsWith(Diagnostic.BASE) }
-        for (old in live.sortedByDescending { it.lastUsedAt }.drop(LIVE_BACKGROUND_TABS)) {
+    private fun sleepOld(keep: Int = LIVE_BACKGROUND_TABS) {
+        val live = tabs.filter { it !== current && it.hasWebView && it.pendingUrl == null && !it.awake && it.url.startsWith("http") && !it.url.startsWith(Diagnostic.BASE) }
+        for (old in live.sortedByDescending { it.lastUsedAt }.drop(keep)) {
             val i = tabs.indexOf(old)
             val copy = BrowserTab(old.id, context, listener)
             old.sleepInto(copy)
             tabs[i] = copy
             old.destroy()
+        }
+    }
+
+    /** Release off-screen bitmaps and background WebViews when the system asks for memory. */
+    fun trimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            tabs.forEach { if (it !== current) it.dropThumb() }
+        }
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            val keep = if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) 0 else 1
+            sleepOld(keep)
         }
     }
 
@@ -128,7 +139,7 @@ class TabManager(private val context: Context, private val listener: TabListener
         val gone = HashSet<String>()
         for (t in due) {
             val sites = t.visited + listOfNotNull(com.videograb.app.util.UrlUtils.host(t.url))
-            t.webView.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(e){}", null)
+            if (t.hasWebView) t.webView.evaluateJavascript("try{localStorage.clear();sessionStorage.clear()}catch(e){}", null)
             for (h in sites) {
                 if (CookieGuard.trusted(h) || stillOpen.any { com.videograb.app.util.UrlUtils.sameSite(it, "https://$h/") }) continue
                 CookieGuard.forget(h)

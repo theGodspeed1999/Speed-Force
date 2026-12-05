@@ -382,8 +382,10 @@ class MainActivity : ComponentActivity(), TabListener {
         Prefs.multiMode = on
         tabs.tabs.forEach {
             if (!on) it.awake = false
-            it.installScript()
-            it.webView.evaluateJavascript("window.__vgSetMulti&&window.__vgSetMulti($on)", null)
+            if (it.hasWebView) {
+                it.installScript()
+                it.webView.evaluateJavascript("window.__vgSetMulti&&window.__vgSetMulti($on)", null)
+            }
         }
     }
 
@@ -453,6 +455,7 @@ class MainActivity : ComponentActivity(), TabListener {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) AdBillboard.dropLive()
+        if (::tabs.isInitialized) tabs.trimMemory(level)
     }
 
     /** Private mode: hide the app from screenshots, screen recording and the recent-apps preview. */
@@ -463,7 +466,7 @@ class MainActivity : ComponentActivity(), TabListener {
 
     /** Push changed settings (ad mode, cookies) into the open tabs. */
     fun applySettingsToTabs() {
-        tabs.tabs.forEach { it.applySettings() }
+        tabs.tabs.forEach { if (it.hasWebView) it.applySettings() }
     }
 
     /** Current ad mode (HIDE / BLOCK / OFF), observable by the screens. */
@@ -499,8 +502,10 @@ class MainActivity : ComponentActivity(), TabListener {
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         WebStorage.getInstance().deleteAllData()
-        if (::tabs.isInitialized) tabs.tabs.forEach { it.webView.clearCache(true); it.webView.clearHistory() }
+        val live = if (::tabs.isInitialized) tabs.tabs.filter { it.hasWebView } else emptyList()
+        if (live.isNotEmpty()) live.forEach { it.webView.clearCache(true); it.webView.clearHistory() }
         else WebView(this).apply { clearCache(true); destroy() }
+        if (::tabs.isInitialized) tabs.tabs.forEach { it.dropThumb() }
         if (!keepHistory) Prefs.clearHistory()
     }
 

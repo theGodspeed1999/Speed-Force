@@ -382,26 +382,34 @@ static string gestureKey() {
   }
   return key;
 }
-static string pageScript() {
-  json ads = json::array();
-  for (auto& h : split(g_pageHosts, '\n')) { string t = trim(h); if (!t.empty()) ads.push_back(t); }
+static const wstring& pageScriptW() {
+  static json s_adsJson;
+  static wstring s_tailW;
+  static string s_lastKey;
+  static wstring s_cached;
+  if (s_adsJson.is_null()) {
+    s_adsJson = json::array();
+    for (auto& h : split(g_pageHosts, '\n')) { string t = trim(h); if (!t.empty()) s_adsJson.push_back(t); }
+    s_tailW = W(
+      "\n(function(){var cfg=window.__vgCfg;try{var top=(location.ancestorOrigins&&location.ancestorOrigins.length)?new URL(location.ancestorOrigins[location.ancestorOrigins.length-1]).hostname:location.hostname;top=top.toLowerCase().replace(/^www\\./,'');if(cfg.off.indexOf(top)>=0)cfg={mode:'OFF',ads:[],wake:'',off:cfg.off,scam:cfg.scam};}catch(e){}window.__vgCfg=cfg;})();\n" +
+      g_guardJs + "\n(window.__vgCfg);\n" + g_detectJs);
+  }
   json off = g_settings["shieldsOff"];
-  json cfg = {{"multi", g_settings.value("multiMode", false)}, {"reject", g_settings.value("rejectCookies", true)}, {"mode", mode()}, {"ads", mode() == "OFF" ? json::array() : ads}, {"wake", ""}, {"off", off}, {"scam", g_scamRe}};
-  string s = "(function(){if(window.VideoGrabNative)return;";
-  s += "window.VideoGrabNative={postMessage:function(x){try{window.chrome.webview.postMessage(String(x).slice(0,20000))}catch(e){}}};";
-  s += "var cfg=" + cfg.dump() + ";window.__vgCfg=cfg;";
-  // A tap or key press by the user (lets downloads started by pages themselves be told apart)
-  // only real input counts (isTrusted), and the report goes out through the sender saved before the page's own scripts ran
-  s += "var send=window.chrome.webview.postMessage.bind(window.chrome.webview);"
-       "var last=0;function g(e){if(!e.isTrusted)return;var n=Date.now();if(n-last>400){last=n;send('{\"t\":\"gesture\",\"k\":\"" + gestureKey() + "\"}')}}"
-       "addEventListener('pointerdown',g,true);addEventListener('keydown',g,true);";
-  s += "})();\n";
-  // guard.js wants its settings as an argument; detect.js reads window.__vgCfg
-  s += "(function(){var cfg=window.__vgCfg;try{var top=(location.ancestorOrigins&&location.ancestorOrigins.length)?new URL(location.ancestorOrigins[location.ancestorOrigins.length-1]).hostname:location.hostname;top=top.toLowerCase().replace(/^www\\./,'');if(cfg.off.indexOf(top)>=0)cfg={mode:'OFF',ads:[],wake:'',off:cfg.off,scam:cfg.scam};}catch(e){}window.__vgCfg=cfg;})();\n";
-  s += g_guardJs + "\n";
-  s += "(window.__vgCfg);\n";
-  s += g_detectJs;
-  return s;
+  string m = mode();
+  json cfg = {{"multi", g_settings.value("multiMode", false)}, {"reject", g_settings.value("rejectCookies", true)}, {"mode", m}, {"ads", m == "OFF" ? json::array() : s_adsJson}, {"wake", ""}, {"off", off}, {"scam", g_scamRe}};
+  string key = cfg.dump();
+  if (key == s_lastKey && !s_cached.empty()) return s_cached;
+  s_lastKey = key;
+  string head = "(function(){if(window.VideoGrabNative)return;"
+    "window.VideoGrabNative={postMessage:function(x){try{window.chrome.webview.postMessage(String(x).slice(0,20000))}catch(e){}}};"
+    "var cfg=" + key + ";window.__vgCfg=cfg;"
+    // A tap or key press by the user (lets downloads started by pages themselves be told apart)
+    // only real input counts (isTrusted), and the report goes out through the sender saved before the page's own scripts ran
+    "var send=window.chrome.webview.postMessage.bind(window.chrome.webview);"
+    "var last=0;function g(e){if(!e.isTrusted)return;var n=Date.now();if(n-last>400){last=n;send('{\"t\":\"gesture\",\"k\":\"" + gestureKey() + "\"}')}}"
+    "addEventListener('pointerdown',g,true);addEventListener('keydown',g,true);})();";
+  s_cached = W(head) + s_tailW;
+  return s_cached;
 }
 
 // ---------------------------------------------------------------- tabs
@@ -483,12 +491,21 @@ static void selectTab(Tab* t) {
   Tab* prev = g_cur;
   g_cur = t;
   t->lastUsed = unixMs();
-  if (prev && prev != t) { prev->hiddenSince = nowMs(); if (prev->ctl) prev->ctl->put_IsVisible(FALSE); }
+  if (prev && prev != t) {
+    prev->hiddenSince = nowMs();
+    if (prev->ctl) prev->ctl->put_IsVisible(FALSE);
+    if (prev->wv && !prev->awake) {
+      if (auto w19 = prev->wv.as<ICoreWebView2_19>(IID_ICoreWebView2_19)) w19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+    }
+  }
   ensureView(t);
-  if (t->wv && t->suspended) {
-    auto w3 = t->wv.as<ICoreWebView2_3>(IID_ICoreWebView2_3);
-    if (w3) w3->Resume();
-    t->suspended = false;
+  if (t->wv) {
+    if (auto w19 = t->wv.as<ICoreWebView2_19>(IID_ICoreWebView2_19)) w19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+    if (t->suspended) {
+      auto w3 = t->wv.as<ICoreWebView2_3>(IID_ICoreWebView2_3);
+      if (w3) w3->Resume();
+      t->suspended = false;
+    }
   }
   if (t->ctl) { t->ctl->put_IsVisible(TRUE); t->ctl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
   layout();
@@ -533,7 +550,7 @@ static void addPageScript(Tab* t) {
   if (!t->wv) return;
   if (!t->pageScriptId.empty()) { t->wv->RemoveScriptToExecuteOnDocumentCreated(t->pageScriptId.c_str()); t->pageScriptId.clear(); }
   int id = t->id;
-  t->wv->AddScriptToExecuteOnDocumentCreated(W(pageScript()).c_str(), H2(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler, HRESULT, LPCWSTR, ([id](HRESULT, LPCWSTR sid) -> HRESULT {
+  t->wv->AddScriptToExecuteOnDocumentCreated(pageScriptW().c_str(), H2(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler, HRESULT, LPCWSTR, ([id](HRESULT, LPCWSTR sid) -> HRESULT {
     for (auto& x : g_tabs) if (x->id == id && sid) x->pageScriptId = sid;
     return S_OK;
   })));
@@ -2397,7 +2414,7 @@ static void handleUi(const json& m) {
   else if (c == "updateEngine") {
     runProcess(ytCommand({"-U"}), ytEnv(), nullptr, [=](RunResult rr) {
       string r = rr.code != 0 ? "Update failed: " + shortError(rr.err) : (rr.out.find("up to date") != string::npos || rr.out.find("up-to-date") != string::npos) ? "Already up to date" : "Updated";
-      if (rr.code == 0) { g_settings["engineUpdated"] = unixMs(); saveSettings(); }
+      if (rr.code == 0) { DeleteFileW((g_engine + L"\\yt-dlp.exe.old").c_str()); g_settings["engineUpdated"] = unixMs(); saveSettings(); }
       replyUi(id, r);
     });
   }
@@ -2775,9 +2792,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       if (w == 1) { KillTimer(h, 1); doPushState(); }
       else if (w == 2) { KillTimer(h, 2); doSendDownloads(); }
       else if (w == 3) {
-        // every 10 s: tabs that were not looked at for a minute go to sleep (they keep their page, use almost no memory)
+        // every 10 s: tabs that were not looked at for 25s go to sleep (they keep their page, use almost no memory)
         ULONGLONG now = nowMs();
-        for (auto& t : g_tabs) if (t.get() != g_cur && t->wv && !t->awake && !t->suspended && t->hiddenSince && now - t->hiddenSince > 60000) {
+        for (auto& t : g_tabs) if (t.get() != g_cur && t->wv && !t->awake && !t->suspended && t->hiddenSince && now - t->hiddenSince > 25000) {
           if (auto w19 = t->wv.as<ICoreWebView2_19>(IID_ICoreWebView2_19)) w19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
           suspendTab(t.get());
         }
@@ -2821,9 +2838,9 @@ static wstring torArgs() {
          L" --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\" --force-webrtc-ip-handling-policy=disable_non_proxied_udp --disable-quic --dns-prefetch-disable ";
 }
 static bool startEngine() {
-  // fewer engine processes and no background extras: less memory
+  // fewer engine processes, bounded disk/media caches, and no background extras: less memory and disk bloat
   SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-    wstring(g_settings.value("block3p", false) ? L"--test-third-party-cookie-phaseout " : L"").append(torArgs()).append(L"--renderer-process-limit=4 --disable-background-networking --disable-component-update --disable-sync --disable-features=msEdgeShoppingAssistant,msEdgeRewards,Translate").append(g_torCc.empty() ? L"" : L",msSmartScreenProtection,MediaRouter,DialMediaRouteProvider").append(L" --disable-breakpad --no-pings").c_str());
+    wstring(g_settings.value("block3p", false) ? L"--test-third-party-cookie-phaseout " : L"").append(torArgs()).append(L"--renderer-process-limit=3 --disk-cache-size=67108864 --media-cache-size=33554432 --disable-background-networking --disable-component-update --disable-sync --disable-features=msEdgeShoppingAssistant,msEdgeRewards,Translate").append(g_torCc.empty() ? L"" : L",msSmartScreenProtection,MediaRouter,DialMediaRouteProvider").append(L" --disable-breakpad --no-pings").c_str());
   wstring udf = g_data + L"\\browser";
   typedef HRESULT(STDAPICALLTYPE * CreateEnvFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
   HMODULE loader = LoadLibraryW((g_exe + L"\\WebView2Loader.dll").c_str());

@@ -450,6 +450,7 @@ fun BrowserScreen(activity: MainActivity) {
                         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         itemsIndexed(tabs.tabs, key = { _, t -> t.id }) { i, t ->
+                            androidx.compose.runtime.LaunchedEffect(t.id, t.url) { t.ensureThumb() }
                             val here = i == tabs.currentIndex
                             val h = if (t.isStart) "" else UrlUtils.host(t.url)?.removePrefix("www.") ?: ""
                             Surface(
