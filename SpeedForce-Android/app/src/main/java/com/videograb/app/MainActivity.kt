@@ -105,6 +105,20 @@ class MainActivity : ComponentActivity(), TabListener {
         else f?.delete()
     }
 
+    // ---- VPN: Android asks the user once before an app may make a VPN ----
+    private var vpnAfterConsent: (() -> Unit)? = null
+    private val vpnConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val next = vpnAfterConsent; vpnAfterConsent = null
+        if (r.resultCode == RESULT_OK) next?.invoke()
+        else android.widget.Toast.makeText(this, "VPN not allowed", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    /** Runs [then] once Android allows this app to make a VPN (asks the first time). */
+    fun withVpnPermission(then: () -> Unit) {
+        val ask = android.net.VpnService.prepare(this)
+        if (ask == null) then() else { vpnAfterConsent = then; vpnConsent.launch(ask) }
+    }
+
     fun pickPhotoForSearch() =
         photoPicker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
 
@@ -185,7 +199,7 @@ class MainActivity : ComponentActivity(), TabListener {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                                 IconButton({ screen = 0 }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to browser") }
                                 Text(
-                                    when (screen) { 1 -> "Downloads"; 2 -> "Shields log"; else -> "Settings" },
+                                    when (screen) { 1 -> "Downloads"; 2 -> "Shields log"; 4 -> "VPN"; else -> "Settings" },
                                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -195,6 +209,7 @@ class MainActivity : ComponentActivity(), TabListener {
                                 0 -> BrowserScreen(this@MainActivity)
                                 1 -> DownloadsScreen(this@MainActivity)
                                 2 -> AdsScreen(this@MainActivity)
+                                4 -> com.videograb.app.ui.VpnScreen(this@MainActivity)
                                 else -> SettingsScreen(this@MainActivity)
                             }
                         }

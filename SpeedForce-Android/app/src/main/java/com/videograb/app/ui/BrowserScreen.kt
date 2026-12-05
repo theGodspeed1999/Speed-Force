@@ -328,6 +328,12 @@ fun BrowserScreen(activity: MainActivity) {
                     if (tab.url.startsWith("http") && !tab.url.startsWith(com.videograb.app.browser.Diagnostic.BASE)) tab.showDiagnostic(tab.url, "", tab.lastStatus)
                     else Toast.makeText(activity, "Open the page that does not load, then use this", Toast.LENGTH_LONG).show()
                 })
+                MenuRow(Icons.Filled.Lock, "VPN", { showMenu = false; activity.openScreen(4) },
+                    hint = when (val v = com.videograb.app.net.SfVpnService.state.value) {
+                        is com.videograb.app.net.SfVpnService.State.Connected -> "On: ${v.country}"
+                        is com.videograb.app.net.SfVpnService.State.Connecting -> "Connecting to ${v.country}…"
+                        else -> "Off. Pick a country, or find where this site opens"
+                    })
                 MenuRow(Icons.Filled.Notifications, "Shields log", { showMenu = false; activity.openScreen(2) },
                     hint = if (activity.blockedCount > 0) "Popups caught: ${activity.blockedCount}" else null)
                 MenuRow(Icons.Filled.Settings, "Settings", { showMenu = false; activity.openScreen(3) })
