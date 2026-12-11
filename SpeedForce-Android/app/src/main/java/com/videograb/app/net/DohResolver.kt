@@ -7,7 +7,11 @@ import java.net.InetAddress
 import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Looks up web addresses through Cloudflare (and Google as a spare) over an encrypted HTTPS
@@ -23,6 +27,8 @@ object DohResolver {
         "https://1.0.0.1/dns-query",
         "https://8.8.8.8/resolve",
     )
+
+    private val askPool = Executors.newCachedThreadPool { r -> Thread(r, "doh").apply { isDaemon = true } }
 
     private class Entry(val addrs: List<InetAddress>, val until: Long)
     private val cache = ConcurrentHashMap<String, Entry>()
@@ -48,7 +54,8 @@ object DohResolver {
         if (found.isEmpty()) {
             // Encrypted lookup unavailable: use the phone's own (may be blocked, but better than nothing)
             found = try { InetAddress.getAllByName(h).toList() } catch (e: Exception) { emptyList() }
-            ttl = 60
+            // Kept only briefly: it may be the provider's "blocked" answer, so the next try asks the encrypted servers again
+            ttl = 10
         }
         if (found.isNotEmpty()) cache[h] = Entry(found, now + ttl.coerceIn(30, 3600) * 1000L)
         return found
@@ -60,11 +67,22 @@ object DohResolver {
      * already say "no address" while another still has it (seen with some video hosts).
      */
     private fun query(host: String, type: String): Pair<List<InetAddress>, Int>? {
+        // All servers at once, first real answer wins: some networks drop many new connections to
+        // these servers, and asking them one after another made the first page load stall or fail.
+        val cs = ExecutorCompletionService<Pair<List<InetAddress>, Int>?>(askPool)
+        val asks = servers.map { s -> cs.submit(Callable { ask(s, host, type) }) }
         var empty: Pair<List<InetAddress>, Int>? = null
-        for (s in servers) {
-            val r = ask(s, host, type) ?: continue
-            if (r.first.isNotEmpty()) return r
-            empty = r
+        val deadline = System.currentTimeMillis() + 9000
+        try {
+            repeat(asks.size) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) return empty
+                val r = cs.poll(left, TimeUnit.MILLISECONDS)?.let { runCatching { it.get() }.getOrNull() } ?: return@repeat
+                if (r.first.isNotEmpty()) return r
+                empty = r
+            }
+        } finally {
+            asks.forEach { it.cancel(false) }
         }
         return empty
     }
@@ -79,6 +97,7 @@ object DohResolver {
                 c.connectTimeout = 4000
                 c.readTimeout = 4000
                 c.setRequestProperty("Accept", "application/dns-json")
+                var reuse = false
                 try {
                     if (c.responseCode != 200) return null
                     val o = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
@@ -93,9 +112,11 @@ object DohResolver {
                         list.add(InetAddress.getByName(data))
                         ttl = minOf(ttl, a.optInt("TTL", 300))
                     }
+                    reuse = true
                     return list to ttl
                 } finally {
-                    c.disconnect()
+                    // A fully read answer leaves the connection open for the next question (no new connection to set up)
+                    if (!reuse) c.disconnect()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "lookup of $host at $s failed: ${e.message}")
