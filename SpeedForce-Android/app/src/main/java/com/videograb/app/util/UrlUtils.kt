@@ -160,6 +160,14 @@ object UrlUtils {
     /** Hover previews, thumbnails and site-wide background clips: not the film the user wants. */
     fun looksLikePreviewClip(url: String): Boolean = clipName.containsMatchIn(fileName(url))
 
+    private val blankName = Regex("""^blank\.(mp4|webm|m4a|mp3)$""", RegexOption.IGNORE_CASE)
+
+    /** A video player's own files (Fluid Player's tiny blank.mp4 that unlocks sound/autoplay): never the film. */
+    fun isPlayerAsset(url: String): Boolean {
+        val h = host(url) ?: return false
+        return h == "fluidplayer.com" || h.endsWith(".fluidplayer.com") || blankName.matches(fileName(url))
+    }
+
     /** Short readable name for a stream URL, e.g. "cdn.site.com/…/master.m3u8". */
     fun shortName(url: String): String {
         val h = host(url) ?: ""

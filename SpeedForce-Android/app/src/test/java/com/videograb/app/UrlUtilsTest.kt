@@ -99,4 +99,11 @@ class UrlUtilsTest {
         assertEquals("https://www.example.com/view_video.php?viewkey=abc", roundTrip.pageUrl)
         assertEquals("https://www.example.com/view_video.php?viewkey=abc", roundTrip.recoverUrl)
     }
+
+    @Test fun playerOwnFilesAreNotTheFilm() {
+        assertTrue(UrlUtils.isPlayerAsset("https://cdn.fluidplayer.com/v3/current/static/blank.mp4"))
+        assertTrue(UrlUtils.isPlayerAsset("https://player.example.com/assets/blank.mp4?v=2"))
+        assertFalse(UrlUtils.isPlayerAsset("https://st2.example.com/videos/Some-Title-1080p.mp4"))
+        assertFalse(UrlUtils.isPlayerAsset("https://cdn.example.com/blank-space-trailer.mp4"))
+    }
 }

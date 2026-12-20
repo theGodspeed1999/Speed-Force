@@ -76,7 +76,7 @@ class PickerController(private val context: Context, private val scope: Coroutin
         val list = ArrayList<Candidate>()
         val added = HashSet<String>()
         fun add(url: String?, label: String, referer: String?, ua: String? = null, stream: Boolean = false) {
-            if (!UrlUtils.isHttp(url) || !added.add(UrlUtils.dedupeKey(url!!))) return
+            if (!UrlUtils.isHttp(url) || (stream && UrlUtils.isPlayerAsset(url!!)) || !added.add(UrlUtils.dedupeKey(url!!))) return
             val origin = if (stream && referer != null) UrlUtils.origin(referer) else null
             val ctx = RequestContext.capture(context, listOf(url, req.pageUrl, req.frameUrl, referer), referer, ua, origin)
             list.add(Candidate(url, label, ctx, stream))
